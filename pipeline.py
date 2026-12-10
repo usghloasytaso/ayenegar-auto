@@ -3,13 +3,11 @@ import io
 import json
 import time
 import asyncio
-import urllib.parse
 import requests
 import edge_tts
 from PIL import Image, ImageOps
 from google import genai
 from supabase import create_client
-from huggingface_hub import InferenceClient
 from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -19,7 +17,8 @@ MAKE_PUBLISH_WEBHOOK_URL = os.environ["MAKE_PUBLISH_WEBHOOK_URL"]
 MAKE_ANALYTICS_WEBHOOK_URL = os.environ["MAKE_ANALYTICS_WEBHOOK_URL"]
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
+
+WORKER_IMAGE_URL = "https://ayenegar-panel.jacklony208080.workers.dev/api/image"
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -122,50 +121,29 @@ async def generate_voice(text, voice_id, voice_rate, output_path="voice.mp3"):
 
 def download_images(prompts):
     paths = []
-    hf_client = InferenceClient(token=HF_TOKEN) if HF_TOKEN else None
+    headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
 
     for i, p in enumerate(prompts):
         path = f"scene_{i}.jpg"
-        saved = False
-
-        # تولید تصویر با سهمیه رایگان Hugging Face (مدل FLUX.1-schnell)
-        if hf_client:
-            for attempt in range(3):
-                try:
-                    img = hf_client.text_to_image(
-                        p,
-                        model="black-forest-labs/FLUX.1-schnell"
-                    )
-                    img = ImageOps.fit(img.convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
-                    img.save(path, "JPEG", quality=95)
-                    paths.append(path)
-                    saved = True
-                    break
-                except Exception as e:
-                    print(f"HF retry {attempt+1} for image {i}: {e}")
-                    time.sleep(5)
-
-        # روش پشتیبان (Pollinations با مدل سبک‌تر)
-        if not saved:
-            encoded = urllib.parse.quote(p)
-            seed = int(time.time()) + i * 19
-            url = f"https://image.pollinations.ai/prompt/{encoded}?width=720&height=1280&model=turbo&seed={seed}&nologo=true"
-            headers = {"User-Agent": "Mozilla/5.0"}
-            for attempt in range(3):
-                try:
-                    r = requests.get(url, headers=headers, timeout=90)
-                    r.raise_for_status()
-                    img = Image.open(io.BytesIO(r.content)).convert("RGB")
-                    img.save(path, "JPEG", quality=95)
-                    paths.append(path)
-                    saved = True
-                    break
-                except Exception as e:
-                    print(f"Pollinations retry {attempt+1} for image {i}: {e}")
-                    time.sleep(6)
-
-        if not saved:
-            raise RuntimeError(f"Failed to download image {i}")
+        for attempt in range(3):
+            try:
+                r = requests.post(
+                    WORKER_IMAGE_URL,
+                    headers=headers,
+                    json={"prompt": p},
+                    timeout=90
+                )
+                r.raise_for_status()
+                img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                img = ImageOps.fit(img, (720, 1280), Image.Resampling.LANCZOS)
+                img.save(path, "JPEG", quality=95)
+                paths.append(path)
+                break
+            except Exception as e:
+                print(f"Cloudflare AI retry {attempt+1} for image {i}: {e}")
+                time.sleep(4)
+        else:
+            raise RuntimeError(f"Failed to generate image {i}")
 
     return paths
 
