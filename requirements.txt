@@ -1,0 +1,6 @@
+google-genai
+requests
+edge-tts
+moviepy==1.0.3
+supabase
+Pillow==9.5.0
