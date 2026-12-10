@@ -13,9 +13,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install FFmpeg & Dependencies
+      - name: Install FFmpeg, Fonts & Dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-vazirmatn fonts-amiri
           pip install -r requirements.txt
       - name: Run Ayenegar Pipeline
         env:
@@ -26,5 +26,4 @@ jobs:
           MAKE_ANALYTICS_WEBHOOK_URL: ${{ secrets.MAKE_ANALYTICS_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python pipeline.py
