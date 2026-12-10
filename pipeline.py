@@ -6,9 +6,10 @@ import asyncio
 import urllib.parse
 import requests
 import edge_tts
-from PIL import Image
+from PIL import Image, ImageOps
 from google import genai
 from supabase import create_client
+from huggingface_hub import InferenceClient
 from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
 
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
@@ -18,6 +19,7 @@ MAKE_PUBLISH_WEBHOOK_URL = os.environ["MAKE_PUBLISH_WEBHOOK_URL"]
 MAKE_ANALYTICS_WEBHOOK_URL = os.environ["MAKE_ANALYTICS_WEBHOOK_URL"]
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 TG_CHAT_ID = os.environ["TG_CHAT_ID"]
+HF_TOKEN = os.environ.get("HF_TOKEN", "")
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -77,7 +79,7 @@ def generate_concept(analytics_text, past_topics, cfg):
     topic_instruction = (
         f"موضوع درخواستی مدیر پیج برای این ویدیو دقیقاً این است (حتماً همین موضوع و آیه مرتبط با آن را بساز): «{custom_topic}»"
         if custom_topic
-        else f"بر اساس آمار تعامل پست‌های قبلی، یک موضوع جدید، عمیق و جذاب از قرآن انتخاب کن (شامل نام سوره و شماره آیه) که در لیست موضوعات قبلی نباشد."
+        else "بر اساس آمار تعامل پست‌های قبلی، یک موضوع جدید، عمیق و جذاب از قرآن انتخاب کن (شامل نام سوره و شماره آیه) که در لیست موضوعات قبلی نباشد."
     )
 
     prompt = f"""
@@ -120,24 +122,51 @@ async def generate_voice(text, voice_id, voice_rate, output_path="voice.mp3"):
 
 def download_images(prompts):
     paths = []
+    hf_client = InferenceClient(token=HF_TOKEN) if HF_TOKEN else None
+
     for i, p in enumerate(prompts):
-        encoded = urllib.parse.quote(p)
-        seed = int(time.time()) + i * 19
-        url = f"https://image.pollinations.ai/prompt/{encoded}?width=720&height=1280&model=flux&seed={seed}&nologo=true"
-        for attempt in range(3):
-            try:
-                r = requests.get(url, timeout=90)
-                r.raise_for_status()
-                img = Image.open(io.BytesIO(r.content)).convert("RGB")
-                path = f"scene_{i}.jpg"
-                img.save(path, "JPEG", quality=95)
-                paths.append(path)
-                break
-            except Exception as e:
-                print(f"Retry {attempt+1} for image {i}: {e}")
-                time.sleep(5)
-        else:
+        path = f"scene_{i}.jpg"
+        saved = False
+
+        # تولید تصویر با سهمیه رایگان Hugging Face (مدل FLUX.1-schnell)
+        if hf_client:
+            for attempt in range(3):
+                try:
+                    img = hf_client.text_to_image(
+                        p,
+                        model="black-forest-labs/FLUX.1-schnell"
+                    )
+                    img = ImageOps.fit(img.convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
+                    img.save(path, "JPEG", quality=95)
+                    paths.append(path)
+                    saved = True
+                    break
+                except Exception as e:
+                    print(f"HF retry {attempt+1} for image {i}: {e}")
+                    time.sleep(5)
+
+        # روش پشتیبان (Pollinations با مدل سبک‌تر)
+        if not saved:
+            encoded = urllib.parse.quote(p)
+            seed = int(time.time()) + i * 19
+            url = f"https://image.pollinations.ai/prompt/{encoded}?width=720&height=1280&model=turbo&seed={seed}&nologo=true"
+            headers = {"User-Agent": "Mozilla/5.0"}
+            for attempt in range(3):
+                try:
+                    r = requests.get(url, headers=headers, timeout=90)
+                    r.raise_for_status()
+                    img = Image.open(io.BytesIO(r.content)).convert("RGB")
+                    img.save(path, "JPEG", quality=95)
+                    paths.append(path)
+                    saved = True
+                    break
+                except Exception as e:
+                    print(f"Pollinations retry {attempt+1} for image {i}: {e}")
+                    time.sleep(6)
+
+        if not saved:
             raise RuntimeError(f"Failed to download image {i}")
+
     return paths
 
 
