@@ -11,7 +11,6 @@ from google import genai
 from supabase import create_client
 from moviepy.editor import ImageClip, AudioFileClip, concatenate_videoclips
 
-# خواندن متغیرهای محیطی
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
@@ -23,6 +22,13 @@ TG_CHAT_ID = os.environ["TG_CHAT_ID"]
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
 client = genai.Client(api_key=GEMINI_API_KEY)
 
+STYLE_PROMPTS = {
+    "cinematic_gold": "hyper-realistic, volumetric golden divine light, deep emerald and midnight blue atmosphere, 8k, no text",
+    "cosmic_epic": "epic cosmic scale, glowing nebulae, stars and divine light rays, ultra detailed cinematic, 8k, no text",
+    "heavenly_nature": "breathtaking serene paradise nature, crystal rivers, lush valleys, soft morning sunbeams, 8k, no text",
+    "islamic_art": "majestic ancient Islamic architecture, sacred geometry, golden lanterns, warm spiritual atmosphere, 8k, no text"
+}
+
 
 def send_telegram(msg):
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
@@ -32,8 +38,22 @@ def send_telegram(msg):
         print("Telegram error:", e)
 
 
+def load_settings():
+    res = supabase.table("settings").select("*").eq("id", 1).execute()
+    if res.data:
+        return res.data[0]
+    return {
+        "auto_enabled": True,
+        "voice_id": "fa-IR-FaridNeural",
+        "voice_rate": "-6%",
+        "scene_count": 4,
+        "visual_style": "cinematic_gold",
+        "extra_hashtags": "#آیه‌نگار #قرآن",
+        "custom_topic": ""
+    }
+
+
 def fetch_instagram_analytics():
-    """دریافت آمار لایک و کامنت ۵ پست آخر از Make.com"""
     try:
         r = requests.get(MAKE_ANALYTICS_WEBHOOK_URL, timeout=30)
         if r.status_code == 200 and r.text.strip():
@@ -44,36 +64,42 @@ def fetch_instagram_analytics():
 
 
 def get_past_topics():
-    """گرفتن لیست موضوعات قبلی از سوپابیس برای جلوگیری از تکرار"""
     res = supabase.table("posts").select("topic").order("created_at", desc=True).limit(15).execute()
     topics = [row["topic"] for row in res.data if row.get("topic")]
     return "، ".join(topics) if topics else "ندارد"
 
 
-def generate_concept(analytics_text, past_topics):
-    """انتخاب موضوع جدید قرآنی و تولید سناریو با Gemini"""
-    prompt = f"""
-    تو مدیر محتوا و کارگردان هنری پیج اینستاگرام «آیه‌نگار (@ayenegar.ai)» هستی که مفاهیم، قصص و شگفتی‌های قرآن کریم را به صورت ویدیوهای سینمایی با هوش مصنوعی به تصویر می‌کشد.
+def generate_concept(analytics_text, past_topics, cfg):
+    scene_count = int(cfg.get("scene_count", 4))
+    style_desc = STYLE_PROMPTS.get(cfg.get("visual_style", "cinematic_gold"), STYLE_PROMPTS["cinematic_gold"])
+    custom_topic = (cfg.get("custom_topic") or "").strip()
 
-    آمار تعامل پست‌های اخیر پیج (لایک و کامنت):
+    topic_instruction = (
+        f"موضوع درخواستی مدیر پیج برای این ویدیو دقیقاً این است (حتماً همین موضوع و آیه مرتبط با آن را بساز): «{custom_topic}»"
+        if custom_topic
+        else f"بر اساس آمار تعامل پست‌های قبلی، یک موضوع جدید، عمیق و جذاب از قرآن انتخاب کن (شامل نام سوره و شماره آیه) که در لیست موضوعات قبلی نباشد."
+    )
+
+    prompt = f"""
+    تو مدیر محتوا و کارگردان هنری پیج اینستاگرام «آیه‌نگار (@ayenegar.ai)» هستی.
+
+    آمار تعامل پست‌های اخیر پیج:
     {analytics_text}
 
-    موضوعاتی که قبلاً کار شده‌اند (نباید تکراری باشند):
+    موضوعات قبلی (تکراری نشوند):
     {past_topics}
 
-    بر اساس واکنش مخاطبان در پست‌های قبلی، یک موضوع جدید، عمیق و بسیار جذاب از قرآن انتخاب کن (شامل نام سوره و شماره آیه).
-    نکته مهم برای پرامپت‌های تصویر: به هیچ وجه چهره پیامبران یا شخصیت‌های مقدس را توصیف نکن؛ تمرکز را روی طبیعت باشکوه، نور الهی، کهکشان‌ها، معماری باستانی، دریاها و نشانه‌های خلقت بگذار.
+    {topic_instruction}
+
+    نکته مهم برای پرامپت‌های تصویر: به هیچ وجه چهره پیامبران یا شخصیت‌های مقدس را توصیف نکن. دقیقاً {scene_count} پرامپت انگلیسی بساز که همگی با این سبک بصری هماهنگ باشند: {style_desc}
 
     خروجی را دقیقاً به صورت JSON با ساختار زیر تولید کن:
     {{
       "topic": "عنوان کوتاه موضوع + نام سوره و آیه",
-      "narration": "متن نریشن فارسی بسیار ادبی، آرامش‌بخش و تاثیرگذار (بین ۴۵ تا ۶۰ کلمه، مناسب ویدیوی ۳۰ ثانیه‌ای)",
-      "caption": "کپشن آماده انتشار شامل: 1) نام سوره و آیه با ایموجی 📖 2) متن عربی آیه و ترجمه روان 3) دو جمله کوتاه درباره پیام آیه 4) یک سوال برای افزایش کامنت مخاطبان 💬 5) دعوت به فالو کردن @ayenegar.ai 6) هشتگ‌های مرتبط مثل #آیه‌نگار #قرآن #تدبر_در_قرآن #هوش_مصنوعی",
+      "narration": "متن نریشن فارسی بسیار ادبی، آرامش‌بخش و تاثیرگذار (بین ۴۵ تا ۶۵ کلمه)",
+      "caption": "کپشن آماده انتشار شامل: 1) نام سوره و آیه با ایموجی 📖 2) متن عربی آیه و ترجمه روان 3) دو جمله کوتاه درباره پیام آیه 4) یک سوال برای افزایش کامنت مخاطبان 💬 5) دعوت به فالو کردن @ayenegar.ai",
       "image_prompts": [
-        "Cinematic vertical 9:16 scene 1 in English, hyper-realistic, volumetric golden light, deep emerald and midnight blue atmosphere, 8k, no text, no watermark",
-        "Cinematic vertical 9:16 scene 2 in English, hyper-realistic, volumetric golden light, epic scale, 8k, no text, no watermark",
-        "Cinematic vertical 9:16 scene 3 in English, hyper-realistic, volumetric golden light, spiritual and peaceful mood, 8k, no text, no watermark",
-        "Cinematic vertical 9:16 scene 4 in English, hyper-realistic, volumetric golden light, breathtaking divine nature, 8k, no text, no watermark"
+        "Cinematic vertical 9:16 scene 1 in English, {style_desc}"
       ]
     }}
     """
@@ -82,21 +108,21 @@ def generate_concept(analytics_text, past_topics):
         contents=prompt,
         config={"response_mime_type": "application/json"}
     )
-    return json.loads(response.text)
+    data = json.loads(response.text)
+    data["image_prompts"] = data["image_prompts"][:scene_count]
+    return data
 
 
-async def generate_voice(text, output_path="voice.mp3"):
-    """تولید صدای نریشن فارسی با Edge-TTS"""
-    communicate = edge_tts.Communicate(text, "fa-IR-FaridNeural", rate="-6%")
+async def generate_voice(text, voice_id, voice_rate, output_path="voice.mp3"):
+    communicate = edge_tts.Communicate(text, voice_id, rate=voice_rate)
     await communicate.save(output_path)
 
 
 def download_images(prompts):
-    """تولید و دانلود ۴ تصویر سینمایی از Pollinations با مدل Flux"""
     paths = []
     for i, p in enumerate(prompts):
         encoded = urllib.parse.quote(p)
-        seed = int(time.time()) + i * 17
+        seed = int(time.time()) + i * 19
         url = f"https://image.pollinations.ai/prompt/{encoded}?width=720&height=1280&model=flux&seed={seed}&nologo=true"
         for attempt in range(3):
             try:
@@ -116,7 +142,6 @@ def download_images(prompts):
 
 
 def build_video(image_paths, audio_path, output_path="final_reel.mp4"):
-    """تدوین ویدیو عمودی با افکت زوم نرم سینمایی"""
     audio = AudioFileClip(audio_path)
     duration_per_img = audio.duration / len(image_paths)
     clips = []
@@ -135,7 +160,6 @@ def build_video(image_paths, audio_path, output_path="final_reel.mp4"):
 
 
 def upload_to_supabase(file_path):
-    """آپلود ویدیو در سوپابیس برای دریافت لینک مستقیم"""
     file_name = f"ayenegar_{int(time.time())}.mp4"
     with open(file_path, "rb") as f:
         supabase.storage.from_("videos").upload(file_name, f, {"content-type": "video/mp4"})
@@ -143,7 +167,6 @@ def upload_to_supabase(file_path):
 
 
 def publish_via_make(video_url, caption):
-    """ارسال لینک ویدیو و کپشن به Make.com برای انتشار در اینستاگرام"""
     res = requests.post(
         MAKE_PUBLISH_WEBHOOK_URL,
         json={"video_url": video_url, "caption": caption},
@@ -153,24 +176,40 @@ def publish_via_make(video_url, caption):
 
 
 def main():
+    cfg = load_settings()
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
+
+    if event_name == "schedule" and not cfg.get("auto_enabled", True):
+        print("Auto schedule is paused from Telegram settings.")
+        return
+
     send_telegram("🕌 آیه‌نگار: شروع چرخه تحلیل پیج و ساخت ریلز جدید...")
     analytics = fetch_instagram_analytics()
     past_topics = get_past_topics()
 
-    data = generate_concept(analytics, past_topics)
+    data = generate_concept(analytics, past_topics, cfg)
+
+    if cfg.get("custom_topic"):
+        supabase.table("settings").update({"custom_topic": ""}).eq("id", 1).execute()
+
     send_telegram(f"✍️ موضوع انتخاب شد:\n📌 {data['topic']}")
 
-    asyncio.run(generate_voice(data["narration"]))
+    asyncio.run(generate_voice(
+        data["narration"],
+        cfg.get("voice_id", "fa-IR-FaridNeural"),
+        cfg.get("voice_rate", "-6%")
+    ))
     images = download_images(data["image_prompts"])
     video_path = build_video(images, "voice.mp3")
     video_url = upload_to_supabase(video_path)
 
-    publish_via_make(video_url, data["caption"])
+    full_caption = f"{data['caption']}\n\n{cfg.get('extra_hashtags', '')}".strip()
+    publish_via_make(video_url, full_caption)
 
     supabase.table("posts").insert({
         "topic": data["topic"],
         "script": data["narration"],
-        "caption": data["caption"],
+        "caption": full_caption,
         "video_url": video_url,
         "status": "published"
     }).execute()
