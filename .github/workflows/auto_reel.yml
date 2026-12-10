@@ -15,7 +15,10 @@ jobs:
           python-version: '3.11'
       - name: Install FFmpeg, Fonts & Dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-vazirmatn fonts-amiri
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          sudo curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf" -o /usr/share/fonts/Amiri-Bold.ttf || true
+          sudo curl -fsSL "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf" -o /usr/share/fonts/Vazirmatn-Bold.ttf || true
+          sudo fc-cache -fv
           pip install -r requirements.txt
       - name: Run Ayenegar Pipeline
         env:
