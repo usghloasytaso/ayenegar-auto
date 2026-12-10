@@ -26,4 +26,5 @@ jobs:
           MAKE_ANALYTICS_WEBHOOK_URL: ${{ secrets.MAKE_ANALYTICS_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: python pipeline.py
