@@ -5,6 +5,7 @@ import html
 import json
 import time
 import asyncio
+from datetime import datetime, timezone
 import numpy as np
 import requests
 import edge_tts
@@ -29,7 +30,7 @@ SUPABASE_KEY = os.environ["SUPABASE_KEY"]
 DEFAULT_MAKE_PUBLISH_URL = os.environ.get("MAKE_PUBLISH_WEBHOOK_URL", "")
 DEFAULT_MAKE_ANALYTICS_URL = os.environ.get("MAKE_ANALYTICS_WEBHOOK_URL", "")
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
-TG_CHAT_ID = os.environ["TG_CHAT_ID"]
+SUPER_ADMIN_CHAT_ID = int(os.environ["TG_CHAT_ID"])
 TARGET_PAGE_ID = os.environ.get("TARGET_PAGE_ID", "").strip()
 
 WORKER_IMAGE_URL = "https://ayenegar-panel.jacklony208080.workers.dev/api/image"
@@ -47,8 +48,9 @@ STYLE_PROMPTS = {
 
 
 class LiveProgressTracker:
-    def __init__(self, page_handle):
+    def __init__(self, page_handle, recipient_chat_id):
         self.page_handle = page_handle
+        self.chat_id = recipient_chat_id
         self.message_id = None
         self.percent = 0
         self.stage = "آماده‌سازی..."
@@ -82,7 +84,7 @@ class LiveProgressTracker:
         try:
             r = requests.post(
                 f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML"},
+                json={"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"},
                 timeout=15
             ).json()
             if r.get("ok"):
@@ -109,7 +111,7 @@ class LiveProgressTracker:
             requests.post(
                 f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
                 json={
-                    "chat_id": TG_CHAT_ID,
+                    "chat_id": self.chat_id,
                     "message_id": self.message_id,
                     "text": text,
                     "parse_mode": "HTML",
@@ -129,7 +131,7 @@ class LiveProgressTracker:
         buttons.append([{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}])
 
         payload = {
-            "chat_id": TG_CHAT_ID,
+            "chat_id": self.chat_id,
             "message_id": self.message_id,
             "text": summary_html,
             "parse_mode": "HTML",
@@ -146,7 +148,7 @@ class LiveProgressTracker:
             f"🧨 <code>{html.escape(short_err)}</code>"
         )
         payload = {
-            "chat_id": TG_CHAT_ID,
+            "chat_id": self.chat_id,
             "message_id": self.message_id,
             "text": text,
             "parse_mode": "HTML",
@@ -156,7 +158,7 @@ class LiveProgressTracker:
             requests.post(f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText", json=payload, timeout=15)
 
 
-def call_gemini_with_fallback(prompt, tracker, stage_base_percent=20):
+def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_mode=True):
     models = [
         "gemini-3.1-pro-preview",
         "gemini-3-pro-preview",
@@ -165,16 +167,15 @@ def call_gemini_with_fallback(prompt, tracker, stage_base_percent=20):
         "gemini-2.5-flash-lite"
     ]
     errors_log = []
+    cfg = {"response_mime_type": "application/json"} if json_mode else None
+
     for idx, model_name in enumerate(models):
         try:
-            label = "نگارش سناریو با هوش مصنوعی..." if idx == 0 else f"نگارش سناریو با مدل پشتیبان ({model_name})..."
-            tracker.update(percent=stage_base_percent + idx * 2, stage=label, retry_note="")
-            res = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config={"response_mime_type": "application/json"}
-            )
-            return json.loads(res.text)
+            if tracker:
+                label = "نگارش سناریو با هوش مصنوعی..." if idx == 0 else f"نگارش سناریو با مدل پشتیبان ({model_name})..."
+                tracker.update(percent=stage_base_percent + idx * 2, stage=label, retry_note="")
+            res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
+            return json.loads(res.text) if json_mode else res.text.strip()
         except Exception as e:
             errors_log.append(f"{model_name}: {str(e)[:120]}")
             if idx < len(models) - 1:
@@ -182,7 +183,73 @@ def call_gemini_with_fallback(prompt, tracker, stage_base_percent=20):
     raise RuntimeError("تمام مدل‌های Gemini خطا دادند:\n" + "\n".join(errors_log))
 
 
-# ================= بخش A: پایپ‌لاین پیج‌های داستانی ۶ سکانسی =================
+def is_page_owner_active(page):
+    owner_id = page.get("owner_chat_id") or SUPER_ADMIN_CHAT_ID
+    if int(owner_id) == SUPER_ADMIN_CHAT_ID:
+        return True, int(owner_id)
+    u_res = supabase.table("users").select("*").eq("chat_id", owner_id).execute()
+    if not u_res.data:
+        return False, int(owner_id)
+    u = u_res.data[0]
+    if u.get("role") in ("super_admin", "admin"):
+        return True, int(owner_id)
+    exp = u.get("plan_expires_at")
+    if not exp:
+        return False, int(owner_id)
+    exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
+    return exp_dt > datetime.now(timezone.utc), int(owner_id)
+
+
+def run_daily_analytics_for_page(page, recipient_chat_id):
+    """اجرای تحلیل روزانه خودکار برای هر پیج فعال و ارسال گزارش در تلگرام"""
+    anl_url = (page.get("make_analytics_url") or (DEFAULT_MAKE_ANALYTICS_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
+    live_stats = "وب‌هوک آمار Make ثبت نشده است."
+    if anl_url.startswith("http"):
+        try:
+            r = requests.get(anl_url, timeout=25)
+            if r.ok and r.text.strip():
+                live_stats = r.text.strip()
+        except Exception as e:
+            print("Daily analytics fetch error:", e)
+
+    posts_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(10).execute()
+    topics = "\n".join([f"- {r['topic']}" for r in posts_res.data]) or "ندارد"
+
+    prompt = f"""
+    تو تحلیلگر رشد اینستاگرام هستی. یک گزارش تحلیل روزانه کوتاه و کاربردی (حداکثر ۱۵۰۰ کاراکتر، بدون کاراکترهای # یا *) برای پیج «{page['handle']}» بنویس:
+    آمار تعامل Make.com:
+    {live_stats}
+    آخرین پست‌ها:
+    {topics}
+
+    شامل: 1) ارزیابی تعامل امروز 2) بهترین موضوع برای پست فردا 3) یک نکته کلیدی برای افزایش بازدید.
+    """
+    try:
+        report = call_gemini_with_fallback(prompt, tracker=None, json_mode=False)
+        supabase.table("pages").update({
+            "last_analytics_report": report,
+            "last_analyzed_at": datetime.now(timezone.utc).isoformat()
+        }).eq("id", page["id"]).execute()
+
+        msg = (
+            f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n"
+            f"{html.escape(report[:3200])}"
+        )
+        requests.post(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": recipient_chat_id,
+                "text": msg,
+                "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]}
+            },
+            timeout=15
+        )
+    except Exception as e:
+        print(f"Daily analytics skipped for {page['handle']}:", e)
+
+
+# ================= پایپ‌لاین پیج‌های داستانی ۶ سکانسی =================
 
 def prepare_story_for_gpu(page, tracker):
     custom_topic = (page.get("custom_topic") or "").strip()
@@ -222,7 +289,7 @@ def prepare_story_for_gpu(page, tracker):
       ]
     }}
     """
-    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=25)
+    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=25, json_mode=True)
     scenes = data["scenes"][:6]
     pub_url = (page.get("make_publish_url") or DEFAULT_MAKE_PUBLISH_URL).strip()
 
@@ -242,12 +309,12 @@ def prepare_story_for_gpu(page, tracker):
         "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
         f"📌 <b>عنوان داستان:</b> {html.escape(data['topic'])}\n"
         f"📥 <b>وضعیت:</b> ذخیره شد در صف رندر (<code>pending_gpu</code>)\n\n"
-        "👉 حالا نوت‌بوک <b>Google Colab</b> را باز کنید و <b>Run All</b> را بزنید تا هر ۶ سکانس با کارت گرافیک ساخته و خودکار منتشر شوند."
+        "👉 نوت‌بوک <b>Google Colab</b> را باز کنید و <b>Run All</b> را بزنید تا ویدیو ساخته و منتشر شود."
     )
     tracker.complete(summary)
 
 
-# ================= بخش B: پایپ‌لاین پیج‌های قرآنی (تمام‌خودکار) =================
+# ================= پایپ‌لاین پیج‌های قرآنی =================
 
 def _find_font(patterns, size):
     for pat in patterns:
@@ -327,7 +394,7 @@ def run_quran_page(page, tracker):
     if custom_topic:
         supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
 
-    past_res = supabase.table("posts").select("topic").order("created_at", desc=True).limit(15).execute()
+    past_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(15).execute()
     past_topics = "، ".join([r["topic"] for r in past_res.data if r.get("topic")]) or "ندارد"
 
     topic_rule = (
@@ -358,11 +425,10 @@ def run_quran_page(page, tracker):
       "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
     }}
     """
-    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=18)
+    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=18, json_mode=True)
     data["image_prompts"] = data["image_prompts"][:scene_count]
     tracker.update(percent=30, topic=data["topic"], stage="دریافت صوت تلاوت قرآن...")
 
-    # دانلود تلاوت قرآن
     ayah_path = None
     try:
         q_res = requests.get(f"https://api.alquran.cloud/v1/ayah/{data['surah_number']}:{data['ayah_number']}/ar.alafasy", timeout=25).json()
@@ -380,7 +446,6 @@ def run_quran_page(page, tracker):
     nar_clean = data.get("narration_clean") or nar_tts
     asyncio.run(generate_voice(nar_tts, page.get("voice_id", "fa-IR-FaridNeural"), "voice.mp3"))
 
-    # تولید تصاویر با Cloudflare AI
     img_paths = []
     headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
     for i, p in enumerate(data["image_prompts"]):
@@ -395,7 +460,7 @@ def run_quran_page(page, tracker):
                 img_paths.append(path)
                 tracker.update(retry_note="")
                 break
-            except Exception as e:
+            except Exception:
                 if attempt < 2:
                     tracker.update(retry_note=f"خطا در تصویر {i+1}، تلاش مجدد...")
                     time.sleep(4)
@@ -444,7 +509,7 @@ def run_quran_page(page, tracker):
 
     tracker.update(percent=95, stage="انتشار در اینستاگرام از طریق Make.com...")
     full_caption = f"{data['caption']}\n\n{page.get('extra_hashtags', '')}".strip()
-    pub_url = (page.get("make_publish_url") or DEFAULT_MAKE_PUBLISH_URL).strip()
+    pub_url = (page.get("make_publish_url") or (DEFAULT_MAKE_PUBLISH_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
     if pub_url.startswith("http"):
         r = requests.post(pub_url, json={"video_url": video_url, "caption": full_caption}, timeout=60)
         r.raise_for_status()
@@ -477,7 +542,16 @@ def main():
         pages_to_run = res.data or []
 
     for page in pages_to_run:
-        tracker = LiveProgressTracker(page["handle"])
+        active, owner_chat_id = is_page_owner_active(page)
+        if not active:
+            print(f"Skipping {page['handle']}: owner subscription expired.")
+            continue
+
+        # در اجرای روزانه خودکار، ابتدا تحلیل روزانه پیج ارسال می‌شود
+        if event_name == "schedule":
+            run_daily_analytics_for_page(page, owner_chat_id)
+
+        tracker = LiveProgressTracker(page["handle"], owner_chat_id)
         tracker.start()
         try:
             if page.get("page_type") == "story":
