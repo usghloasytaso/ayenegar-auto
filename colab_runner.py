@@ -59,7 +59,15 @@ def normalize_cookies(raw_json):
 
 
 def run_remote_colab():
-    pending = supabase.table("story_jobs").select("id,status").in_("status", ["pending_gpu", "processing_gpu"]).limit(1).execute()
+    # دریافت جدیدترین داستان در صف
+    pending = (
+        supabase.table("story_jobs")
+        .select("id,status")
+        .in_("status", ["pending_gpu", "processing_gpu"])
+        .order("created_at", desc=True)
+        .limit(1)
+        .execute()
+    )
     if not pending.data:
         print("No pending GPU story jobs found.")
         return
@@ -69,7 +77,7 @@ def run_remote_colab():
         return
 
     job_id = pending.data[0]["id"]
-    print(f"Launching headless international runner for job {job_id}...")
+    print(f"Launching headless international runner for latest job {job_id}...")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
@@ -93,28 +101,24 @@ def run_remote_colab():
         max_wait_seconds = 18 * 60
         elapsed = 0
         while elapsed < max_wait_seconds:
-            time.sleep(15)
-            elapsed += 15
-
-            # بررسی خطاهای احتمالی محیط Colab (کمبود رم یا محدودیت GPU)
-            try:
-                body_text = page.inner_text("body")
-                if "Cannot connect to GPU backend" in body_text or "usage limit" in body_text.lower():
-                    notify_admins("⚠️ <b>هشدار Google Colab:</b> سهمیه استفاده از کارت گرافیک رایگان در اکانت فعلی به پایان رسیده است.")
-                    break
-                if "session crashed after using all available RAM" in body_text:
-                    notify_admins("⚠️ <b>هشدار Google Colab:</b> نشست به دلیل کمبود رم ریست شد. لطفاً مجدداً تست کنید.")
-                    break
-            except Exception:
-                pass
+            time.sleep(10)
+            elapsed += 10
 
             res = supabase.table("story_jobs").select("status").eq("id", job_id).limit(1).execute()
             if res.data:
                 st = res.data[0]["status"]
                 print(f"[{elapsed}s] Current job status: {st}")
-                if st == "completed":
-                    print("Colab finished successfully!")
+                if st in ("completed", "cancelled", "failed_gpu"):
+                    print(f"Stopping runner with status: {st}")
                     break
+
+            try:
+                body_text = page.inner_text("body")
+                if "Cannot connect to GPU backend" in body_text or "usage limit" in body_text.lower():
+                    notify_admins("⚠️ <b>هشدار Google Colab:</b> سهمیه استفاده از کارت گرافیک رایگان به پایان رسیده است.")
+                    break
+            except Exception:
+                pass
 
         browser.close()
 
