@@ -61,34 +61,53 @@ def send_debug_screenshot(page, caption):
         print(f"Screenshot send warning: {e}", flush=True)
 
 
-def normalize_cookies(raw_json):
-    cookies = json.loads(raw_json)
-    cleaned = []
-    for c in cookies:
+def normalize_cookies(raw_text):
+    """پشتیبانی از یک یا چند خروجی JSON پشت‌سرهم و حذف موارد تکراری"""
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(raw_text)
+    raw_list = []
+
+    while idx < length:
+        while idx < length and raw_text[idx].isspace():
+            idx += 1
+        if idx >= length:
+            break
+        obj, next_idx = decoder.raw_decode(raw_text, idx)
+        if isinstance(obj, list):
+            raw_list.extend(obj)
+        elif isinstance(obj, dict):
+            raw_list.append(obj)
+        idx = next_idx
+
+    dedup = {}
+    for c in raw_list:
+        domain = c.get("domain", ".google.com")
+        path = c.get("path", "/")
+        name = c["name"]
         item = {
-            "name": c["name"],
+            "name": name,
             "value": c["value"],
-            "domain": c.get("domain", ".google.com"),
-            "path": c.get("path", "/"),
+            "domain": domain,
+            "path": path,
             "secure": bool(c.get("secure", True)),
             "httpOnly": bool(c.get("httpOnly", False)),
         }
         ss = str(c.get("sameSite", "")).lower()
         if ss in ("strict", "lax", "none"):
             item["sameSite"] = ss.capitalize()
-        cleaned.append(item)
-    return cleaned
+        dedup[(name, domain, path)] = item
+
+    return list(dedup.values())
 
 
 def trigger_colab_run_all(page):
-    """اجرای مطمئن تمام سلول‌ها هم از طریق منوی گرافیکی Runtime و هم کلید میانبر"""
     try:
         page.keyboard.press("Escape")
         time.sleep(1)
     except Exception:
         pass
 
-    # روش ۱: باز کردن منوی Runtime و کلیک روی Run all
     clicked_menu = False
     for selector in ["#runtime-menu-button", "div[role='menubar'] >> text=Runtime", "text=Runtime"]:
         try:
@@ -105,7 +124,6 @@ def trigger_colab_run_all(page):
         except Exception:
             continue
 
-    # روش ۲: ارسال کلید میانبر Ctrl+F9 به عنوان پشتیبان
     if not clicked_menu:
         try:
             page.mouse.click(640, 400)
@@ -117,7 +135,6 @@ def trigger_colab_run_all(page):
 
     time.sleep(4)
 
-    # تایید پنجره هشدار احتمالی "Run anyway" در نوت‌بوک‌های شخصی
     for btn_sel in ["text=Run anyway", "button:has-text('Run anyway')", "mwc-button:has-text('Run anyway')"]:
         try:
             btn = page.locator(btn_sel).first
@@ -148,18 +165,28 @@ def run_remote_colab():
 
     job = pending.data[0]
     job_id = job["id"]
-    print(f"Launching headless runner for job {job_id} ({job.get('topic')})...", flush=True)
+    print(f"Launching stealth runner for job {job_id} ({job.get('topic')})...", flush=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        context = browser.new_context(viewport={"width": 1366, "height": 850})
+        browser = p.chromium.launch(
+            headless=True,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-blink-features=AutomationControlled",
+            ],
+        )
+        context = browser.new_context(
+            viewport={"width": 1366, "height": 850},
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined});")
         context.add_cookies(normalize_cookies(COLAB_COOKIES_RAW))
 
         page = context.new_page()
         page.goto(COLAB_URL, wait_until="domcontentloaded", timeout=90000)
         time.sleep(12)
 
-        # بررسی اینکه آیا گوگل درخواست لاگین مجدد کرده است یا خیر
         current_url = page.url
         body_head = ""
         try:
@@ -170,8 +197,8 @@ def run_remote_colab():
         if "accounts.google.com" in current_url or "Sign in" in body_head:
             send_debug_screenshot(
                 page,
-                "🔐 <b>کوکی‌های Google Colab منقضی شده‌اند!</b>\n\n"
-                "سرور گیت‌هاب به صفحه ورود گوگل هدایت شد. لطفاً در مرورگر خود وارد Colab شوید، با افزونه Cookie-Editor کوکی‌های جدید را کپی و در <code>COLAB_COOKIES_JSON</code> جایگزین کنید."
+                "🔐 <b>نشست گوگل تایید نشد!</b>\n\n"
+                "لطفاً کوکی‌های <code>google.com</code> و <code>colab.research.google.com</code> را طبق راهنما کپی و در <code>COLAB_COOKIES_JSON</code> ذخیره کنید."
             )
             browser.close()
             return
@@ -194,13 +221,12 @@ def run_remote_colab():
                     print(f"Stopping runner with status: {st}", flush=True)
                     break
 
-                # اگر بعد از ۸۰ ثانیه هنوز وضعیت از pending_gpu تغییر نکرد، اسکرین‌شات وضعیت Colab را بفرست
                 if elapsed == 80 and st == "pending_gpu" and not sent_stuck_debug:
                     sent_stuck_debug = True
                     send_debug_screenshot(
                         page,
                         "⚠️ <b>تأخیر در شروع سلول Colab (۸۰ ثانیه گذشت)</b>\n\n"
-                        "تصویر فعلی محیط Google Colab روی سرور گیت‌هاب در بالا ضمیمه شد تا وضعیت اتصال GPU یا پیام احتمالی آن را ببینید."
+                        "تصویر فعلی محیط Google Colab روی سرور گیت‌هاب در بالا ضمیمه شد."
                     )
 
             try:
