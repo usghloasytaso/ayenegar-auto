@@ -10,6 +10,12 @@ FLOW_URL = "https://labs.google/fx/tools/flow"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXTENSION_DIR = os.path.join(BASE_DIR, "extension")
 
+# باید دقیقاً با SHARED_USER_AGENT داخل flow_connect.py روی کامپیوتر شما یکسان باشد
+SHARED_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+
 
 class FlowAuthRequiredError(Exception):
     def __init__(self, message, screenshot_path=""):
@@ -36,13 +42,24 @@ def _save_storage_state(supabase, state_dict):
 
 
 def _inject_storage_state(context, storage_state):
-    """تزریق کوکی‌ها و localStorage نشست ذخیره‌شده به پروفایل دارای اکستنشن"""
+    """تزریق پاک‌سازی‌شده کوکی‌ها و localStorage به پروفایل دارای اکستنشن"""
     cookies = storage_state.get("cookies") or []
-    if cookies:
+    allowed = {"name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite"}
+    clean_cookies = []
+
+    for c in cookies:
+        if not c.get("name") or not c.get("domain"):
+            continue
+        item = {k: v for k, v in c.items() if k in allowed and v is not None}
+        if item.get("sameSite") not in ("Strict", "Lax", "None"):
+            item.pop("sameSite", None)
+        clean_cookies.append(item)
+
+    if clean_cookies:
         try:
-            context.add_cookies(cookies)
+            context.add_cookies(clean_cookies)
         except Exception:
-            for c in cookies:
+            for c in clean_cookies:
                 try:
                     context.add_cookies([c])
                 except Exception:
@@ -72,14 +89,24 @@ def _inject_storage_state(context, storage_state):
 
 def _is_auth_or_region_screen(page):
     url = (page.url or "").lower()
-    if "accounts.google.com" in url or "servicelogin" in url or "challenge" in url:
+    if any(k in url for k in ["accounts.google.com", "servicelogin", "challenge"]):
         return "نشست گوگل منقضی شده و صفحه ورود نمایش داده شد."
     try:
         body = (page.inner_text("body") or "").lower()[:2500]
-        if any(k in body for k in ["در کشور شما در دسترس نیست", "not available in your country", "isn't available in your country"]):
-            return "صفحه محدودیت کشور در Flow نمایش داده شد (اطمینان حاصل کنید پوشه extension در گیت‌هاب آپلود شده باشد)."
-        if any(k in body for k in ["sign in with google", "verify it's you", "unusual traffic", "i'm not a robot"]):
-            return "گوگل درخواست تایید هویت یا کپچا داده است."
+        if any(k in body for k in [
+            "در کشور شما در دسترس نیست",
+            "not available in your country",
+            "isn't available in your country",
+        ]):
+            return "صفحه محدودیت کشور در Flow نمایش داده شد (مطمئن شوید پوشه extension در ریشه ریپازیتوری گیت‌هاب آپلود شده است)."
+        if any(k in body for k in [
+            "choose an account",
+            "sign in with google",
+            "verify it's you",
+            "unusual traffic",
+            "i'm not a robot",
+        ]):
+            return "گوگل درخواست ورود مجدد، تایید هویت یا کپچا داده است."
     except Exception:
         pass
     return None
@@ -121,6 +148,11 @@ def _fill_prompt_box(page, text):
 
 
 def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_scene_ready):
+    """
+    اجرای سکانس‌های باقی‌مانده در Google Flow با نشست ذخیره‌شده و اکستنشن.
+    پس از آماده شدن هر سکانس، تابع on_scene_ready(idx, local_mp4_path) را صدا می‌زند
+    تا پیشرفت در Supabase ذخیره شود.
+    """
     storage_state = _load_storage_state(supabase)
     if not storage_state:
         raise FlowAuthRequiredError(
@@ -135,6 +167,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
         "--no-sandbox",
         "--disable-dev-shm-usage",
         "--lang=en-US",
+        "--disable-features=BoundSessionCredentials,DeviceBoundSessionCredentials,StandardBoundSessionCredentials",
     ]
     if has_ext:
         print(f"Loading Flow extension from: {EXTENSION_DIR}", flush=True)
@@ -154,6 +187,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
                 user_data_dir=profile_dir,
                 headless=headless_mode,
                 args=args,
+                user_agent=SHARED_USER_AGENT,
                 viewport={"width": 1366, "height": 860},
                 locale="en-US",
             )
@@ -171,6 +205,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
                 context.close()
                 raise FlowAuthRequiredError(issue, screenshot_path=shot)
 
+            # ورود به صفحه ساخت پروژه جدید در صورت نمایش صفحه ابتدایی
             _click_first_visible(
                 page,
                 [
@@ -190,6 +225,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
                 context.close()
                 raise FlowAuthRequiredError(issue, screenshot_path=shot)
 
+            # انتخاب نسبت تصویر عمودی 9:16 در صورت مشاهده دکمه آن
             _click_first_visible(page, ["button:has-text('Portrait')", "button:has-text('9:16')"], timeout=2000)
 
             seen_video_urls = set()
@@ -207,6 +243,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
 
             page.on("response", handle_response)
 
+            # ثبت ویدیوهای موجود قبل از شروع تا اشتباهی دانلود نشوند
             try:
                 for el in page.locator("video").all():
                     src = el.get_attribute("src")
@@ -299,6 +336,7 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
 
                 on_scene_ready(idx, out_mp4)
 
+            # ذخیره نشست تازه‌شده در Supabase برای تمدید خودکار
             _save_storage_state(supabase, context.storage_state())
             context.close()
     finally:
