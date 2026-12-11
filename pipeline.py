@@ -47,11 +47,35 @@ STYLE_PROMPTS = {
 }
 
 
+def get_page_recipients(page):
+    """استخراج لیست تمام مدیران ارشد سیستم، مالک پیج و مدیران فرعی همان پیج"""
+    recipients = {SUPER_ADMIN_CHAT_ID}
+    if page.get("owner_chat_id"):
+        recipients.add(int(page["owner_chat_id"]))
+    try:
+        admins = supabase.table("users").select("chat_id").in_("role", ["super_admin", "admin"]).execute()
+        for row in (admins.data or []):
+            if row.get("chat_id"):
+                recipients.add(int(row["chat_id"]))
+    except Exception as e:
+        print("Fetch system admins warning:", e)
+    try:
+        mgrs = supabase.table("page_managers").select("manager_chat_id").eq("page_id", page["id"]).execute()
+        for row in (mgrs.data or []):
+            if row.get("manager_chat_id"):
+                recipients.add(int(row["manager_chat_id"]))
+    except Exception as e:
+        print("Fetch page managers warning:", e)
+    return sorted(recipients)
+
+
 class LiveProgressTracker:
-    def __init__(self, page_handle, recipient_chat_id):
+    """ارسال و آپدیت هم‌زمان نوار پیشرفت زنده برای تمام مدیران مجاز پیج"""
+
+    def __init__(self, page_handle, recipient_chat_ids):
         self.page_handle = page_handle
-        self.chat_id = recipient_chat_id
-        self.message_id = None
+        self.chat_ids = recipient_chat_ids if isinstance(recipient_chat_ids, list) else [recipient_chat_ids]
+        self.message_ids = {}
         self.percent = 0
         self.stage = "آماده‌سازی..."
         self.topic = ""
@@ -81,17 +105,18 @@ class LiveProgressTracker:
         self.percent = 5
         self.stage = "اتصال و بررسی تنظیمات پیج..."
         text = self._build_text()
-        try:
-            r = requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                json={"chat_id": self.chat_id, "text": text, "parse_mode": "HTML"},
-                timeout=15
-            ).json()
-            if r.get("ok"):
-                self.message_id = r["result"]["message_id"]
-                self.last_text = text
-        except Exception as e:
-            print("Telegram start error:", e)
+        self.last_text = text
+        for cid in self.chat_ids:
+            try:
+                r = requests.post(
+                    f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                    json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+                    timeout=15
+                ).json()
+                if r.get("ok"):
+                    self.message_ids[cid] = r["result"]["message_id"]
+            except Exception as e:
+                print(f"Telegram start error for {cid}:", e)
 
     def update(self, percent=None, stage=None, topic=None, retry_note=None):
         if percent is not None:
@@ -104,23 +129,34 @@ class LiveProgressTracker:
             self.retry_note = retry_note
 
         text = self._build_text()
-        if text == self.last_text or not self.message_id:
+        if text == self.last_text:
             return
         self.last_text = text
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
-                json={
-                    "chat_id": self.chat_id,
-                    "message_id": self.message_id,
-                    "text": text,
-                    "parse_mode": "HTML",
-                    "disable_web_page_preview": True
-                },
-                timeout=15
-            )
-        except Exception as e:
-            print("Telegram edit error:", e)
+
+        for cid in self.chat_ids:
+            try:
+                if cid in self.message_ids:
+                    requests.post(
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+                        json={
+                            "chat_id": cid,
+                            "message_id": self.message_ids[cid],
+                            "text": text,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True
+                        },
+                        timeout=15
+                    )
+                else:
+                    r = requests.post(
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                        json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+                        timeout=15
+                    ).json()
+                    if r.get("ok"):
+                        self.message_ids[cid] = r["result"]["message_id"]
+            except Exception as e:
+                print(f"Telegram edit error for {cid}:", e)
 
     def complete(self, summary_html, video_url=None):
         handle_clean = self.page_handle.replace("@", "")
@@ -130,15 +166,35 @@ class LiveProgressTracker:
             buttons[0].insert(0, {"text": "🎬 دانلود ویدیو", "url": video_url})
         buttons.append([{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}])
 
-        payload = {
-            "chat_id": self.chat_id,
-            "message_id": self.message_id,
-            "text": summary_html,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-            "reply_markup": {"inline_keyboard": buttons}
-        }
-        requests.post(f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText", json=payload, timeout=15)
+        for cid in self.chat_ids:
+            try:
+                if cid in self.message_ids:
+                    requests.post(
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+                        json={
+                            "chat_id": cid,
+                            "message_id": self.message_ids[cid],
+                            "text": summary_html,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True,
+                            "reply_markup": {"inline_keyboard": buttons}
+                        },
+                        timeout=15
+                    )
+                else:
+                    requests.post(
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                        json={
+                            "chat_id": cid,
+                            "text": summary_html,
+                            "parse_mode": "HTML",
+                            "disable_web_page_preview": True,
+                            "reply_markup": {"inline_keyboard": buttons}
+                        },
+                        timeout=15
+                    )
+            except Exception as e:
+                print(f"Telegram complete error for {cid}:", e)
 
     def fail(self, error_msg):
         short_err = str(error_msg)[:600]
@@ -147,15 +203,22 @@ class LiveProgressTracker:
             f"📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n"
             f"🧨 <code>{html.escape(short_err)}</code>"
         )
-        payload = {
-            "chat_id": self.chat_id,
-            "message_id": self.message_id,
-            "text": text,
-            "parse_mode": "HTML",
-            "reply_markup": {"inline_keyboard": [[{"text": "🏠 منوی اصلی", "callback_data": "act:main"}]]}
-        }
-        if self.message_id:
-            requests.post(f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText", json=payload, timeout=15)
+        for cid in self.chat_ids:
+            try:
+                if cid in self.message_ids:
+                    requests.post(
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+                        json={
+                            "chat_id": cid,
+                            "message_id": self.message_ids[cid],
+                            "text": text,
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": [[{"text": "🏠 منوی اصلی", "callback_data": "act:main"}]]}
+                        },
+                        timeout=15
+                    )
+            except Exception as e:
+                print(f"Telegram fail error for {cid}:", e)
 
 
 def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_mode=True):
@@ -186,22 +249,21 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_
 def is_page_owner_active(page):
     owner_id = page.get("owner_chat_id") or SUPER_ADMIN_CHAT_ID
     if int(owner_id) == SUPER_ADMIN_CHAT_ID:
-        return True, int(owner_id)
+        return True
     u_res = supabase.table("users").select("*").eq("chat_id", owner_id).execute()
     if not u_res.data:
-        return False, int(owner_id)
+        return False
     u = u_res.data[0]
     if u.get("role") in ("super_admin", "admin"):
-        return True, int(owner_id)
+        return True
     exp = u.get("plan_expires_at")
     if not exp:
-        return False, int(owner_id)
+        return False
     exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
-    return exp_dt > datetime.now(timezone.utc), int(owner_id)
+    return exp_dt > datetime.now(timezone.utc)
 
 
-def run_daily_analytics_for_page(page, recipient_chat_id):
-    """اجرای تحلیل روزانه خودکار برای هر پیج فعال و ارسال گزارش در تلگرام"""
+def run_daily_analytics_for_page(page, recipients):
     anl_url = (page.get("make_analytics_url") or (DEFAULT_MAKE_ANALYTICS_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
     live_stats = "وب‌هوک آمار Make ثبت نشده است."
     if anl_url.startswith("http"):
@@ -235,21 +297,20 @@ def run_daily_analytics_for_page(page, recipient_chat_id):
             f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n"
             f"{html.escape(report[:3200])}"
         )
-        requests.post(
-            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-            json={
-                "chat_id": recipient_chat_id,
-                "text": msg,
-                "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]}
-            },
-            timeout=15
-        )
+        for cid in recipients:
+            requests.post(
+                f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
+                json={
+                    "chat_id": cid,
+                    "text": msg,
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]}
+                },
+                timeout=15
+            )
     except Exception as e:
         print(f"Daily analytics skipped for {page['handle']}:", e)
 
-
-# ================= پایپ‌لاین پیج‌های داستانی ۶ سکانسی =================
 
 def prepare_story_for_gpu(page, tracker):
     custom_topic = (page.get("custom_topic") or "").strip()
@@ -313,8 +374,6 @@ def prepare_story_for_gpu(page, tracker):
     )
     tracker.complete(summary)
 
-
-# ================= پایپ‌لاین پیج‌های قرآنی =================
 
 def _find_font(patterns, size):
     for pat in patterns:
@@ -542,16 +601,16 @@ def main():
         pages_to_run = res.data or []
 
     for page in pages_to_run:
-        active, owner_chat_id = is_page_owner_active(page)
-        if not active:
+        if not is_page_owner_active(page):
             print(f"Skipping {page['handle']}: owner subscription expired.")
             continue
 
-        # در اجرای روزانه خودکار، ابتدا تحلیل روزانه پیج ارسال می‌شود
-        if event_name == "schedule":
-            run_daily_analytics_for_page(page, owner_chat_id)
+        recipients = get_page_recipients(page)
 
-        tracker = LiveProgressTracker(page["handle"], owner_chat_id)
+        if event_name == "schedule":
+            run_daily_analytics_for_page(page, recipients)
+
+        tracker = LiveProgressTracker(page["handle"], recipients)
         tracker.start()
         try:
             if page.get("page_type") == "story":
