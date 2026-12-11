@@ -1,0 +1,7 @@
+/* Compact EN | فا switch shared by the popup and the welcome page. */
+.lang-toggle { display: inline-flex; flex: none; padding: 2px; gap: 2px; border: 1px solid var(--glass-edge); border-radius: 999px; background: rgba(4, 8, 24, 0.45); }
+.lang-toggle button { min-width: 30px; padding: 2px 8px; border: 0; border-radius: 999px; background: transparent; color: var(--muted); font: 600 11.5px/1.6 var(--font); cursor: pointer; transition: background 200ms ease, color 200ms ease; }
+.lang-toggle button[lang="fa"] { font-family: "Anjoman", "AFB Vazirmatn", Tahoma, sans-serif; }
+.lang-toggle button:hover { color: var(--ink); }
+.lang-toggle button[aria-pressed="true"] { background: color-mix(in srgb, var(--signal) 30%, transparent); color: var(--ink); }
+html[lang="en"] { --font: "Segoe UI", Arial, sans-serif; }

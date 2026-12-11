@@ -1,0 +1,44 @@
+{
+   "action": {
+      "default_icon": {
+         "128": "icons/icon-128.png",
+         "16": "icons/icon-16.png",
+         "32": "icons/icon-32.png",
+         "48": "icons/icon-48.png"
+      },
+      "default_popup": "popup/popup.html",
+      "default_title": "AI Flow Bypasser"
+   },
+   "background": {
+      "service_worker": "background.js"
+   },
+   "content_scripts": [ {
+      "js": [ "content/bridge.js" ],
+      "matches": [ "https://flow.google.com/*" ],
+      "run_at": "document_start"
+   }, {
+      "js": [ "content/report.js", "content/overlay.js" ],
+      "matches": [ "https://flow.google.com/*" ],
+      "run_at": "document_idle"
+   } ],
+   "default_locale": "en",
+   "description": "__MSG_extensionDescription__",
+   "host_permissions": [ "https://flow.google.com/*", "https://flow.cfcnode.com/*" ],
+   "icons": {
+      "128": "icons/icon-128.png",
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png"
+   },
+   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv0dZx+JsDbLpVlA97xDE50Q/if0yYaGHvqhZTqR/3ntpqyz6Th2bBxwYhbFCeXXpbD6cSYJ6MMI7fZhLyVy0kZTEd+6eEtKz5pteWblfoWIM9GZ/o+iueJK5qTRCmK5vZ8kx+TKQosv04nv82+b6tEh8EPxAHh2JT1Kbr80SDXMa4Plf50QNKRo4R47QRskzWXGODgtrpqLoOpElMhUmih+GTsH0laJ0SkVXVSjqrshL0pLEE5erO9+b4Os4AxrtslouIvDozmGFjY96f8GHVAZrxOyDk9UlEtPrWDGsa7u1craxX/E9XFV9P8XurxAeDTDRHojY0gb6k9RfolmPJQIDAQAB",
+   "manifest_version": 3,
+   "minimum_chrome_version": "111",
+   "name": "AI Flow Bypasser",
+   "permissions": [ "scripting", "storage" ],
+   "update_url": "https://clients2.google.com/service/update2/crx",
+   "version": "1.4.1",
+   "web_accessible_resources": [ {
+      "matches": [ "https://flow.google.com/*" ],
+      "resources": [ "fonts/Vazirmatn.woff2" ]
+   } ]
+}
