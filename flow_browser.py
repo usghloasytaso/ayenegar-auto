@@ -1,9 +1,14 @@
+import os
 import json
 import time
+import shutil
+import tempfile
 import requests
 from patchright.sync_api import sync_playwright
 
 FLOW_URL = "https://labs.google/fx/tools/flow"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+EXTENSION_DIR = os.path.join(BASE_DIR, "extension")
 
 
 class FlowAuthRequiredError(Exception):
@@ -30,12 +35,49 @@ def _save_storage_state(supabase, state_dict):
         print("Refresh session save warning:", e, flush=True)
 
 
-def _is_auth_or_captcha_screen(page):
+def _inject_storage_state(context, storage_state):
+    """تزریق کوکی‌ها و localStorage نشست ذخیره‌شده به پروفایل دارای اکستنشن"""
+    cookies = storage_state.get("cookies") or []
+    if cookies:
+        try:
+            context.add_cookies(cookies)
+        except Exception:
+            for c in cookies:
+                try:
+                    context.add_cookies([c])
+                except Exception:
+                    continue
+
+    origins = storage_state.get("origins") or []
+    origins_map = {}
+    for item in origins:
+        org = item.get("origin")
+        ls = item.get("localStorage") or []
+        if org and ls:
+            origins_map[org] = ls
+
+    if origins_map:
+        js = f"""
+        (() => {{
+          const map = {json.dumps(origins_map, ensure_ascii=False)};
+          const items = map[window.location.origin];
+          if (!items) return;
+          for (const entry of items) {{
+            try {{ window.localStorage.setItem(entry.name, entry.value); }} catch (e) {{}}
+          }}
+        }})();
+        """
+        context.add_init_script(js)
+
+
+def _is_auth_or_region_screen(page):
     url = (page.url or "").lower()
     if "accounts.google.com" in url or "servicelogin" in url or "challenge" in url:
         return "نشست گوگل منقضی شده و صفحه ورود نمایش داده شد."
     try:
         body = (page.inner_text("body") or "").lower()[:2500]
+        if any(k in body for k in ["در کشور شما در دسترس نیست", "not available in your country", "isn't available in your country"]):
+            return "صفحه محدودیت کشور در Flow نمایش داده شد (اطمینان حاصل کنید پوشه extension در گیت‌هاب آپلود شده باشد)."
         if any(k in body for k in ["sign in with google", "verify it's you", "unusual traffic", "i'm not a robot"]):
             return "گوگل درخواست تایید هویت یا کپچا داده است."
     except Exception:
@@ -79,11 +121,6 @@ def _fill_prompt_box(page, text):
 
 
 def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_scene_ready):
-    """
-    اجرای سکانس‌های باقی‌مانده در Google Flow با نشست ذخیره‌شده.
-    پس از آماده شدن هر سکانس، تابع on_scene_ready(idx, local_mp4_path) را صدا می‌زند
-    تا پیشرفت در Supabase ذخیره شود.
-    """
     storage_state = _load_storage_state(supabase)
     if not storage_state:
         raise FlowAuthRequiredError(
@@ -91,171 +128,178 @@ def render_scenes_with_flow(supabase, scenes, anchor, start_index, tracker, on_s
         )
 
     total_scenes = len(scenes)
+    has_ext = os.path.isfile(os.path.join(EXTENSION_DIR, "manifest.json"))
+    has_display = bool(os.environ.get("DISPLAY"))
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage"],
-        )
-        context = browser.new_context(
-            storage_state=storage_state,
-            viewport={"width": 1366, "height": 860},
-            locale="en-US",
-        )
-        page = context.new_page()
+    args = [
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--lang=en-US",
+    ]
+    if has_ext:
+        print(f"Loading Flow extension from: {EXTENSION_DIR}", flush=True)
+        args.extend([
+            f"--disable-extensions-except={EXTENSION_DIR}",
+            f"--load-extension={EXTENSION_DIR}",
+        ])
+    if has_ext and not has_display:
+        args.append("--headless=new")
 
-        tracker.update(percent=30, stage="اتصال به Google Flow با نشست ذخیره‌شده...")
-        page.goto(FLOW_URL, wait_until="domcontentloaded", timeout=90000)
-        time.sleep(8)
+    headless_mode = (not has_display) and (not has_ext)
+    profile_dir = tempfile.mkdtemp(prefix="flow_run_")
 
-        auth_issue = _is_auth_or_captcha_screen(page)
-        if auth_issue:
-            shot = "flow_auth_needed.png"
-            page.screenshot(path=shot, full_page=False)
-            browser.close()
-            raise FlowAuthRequiredError(auth_issue, screenshot_path=shot)
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=headless_mode,
+                args=args,
+                viewport={"width": 1366, "height": 860},
+                locale="en-US",
+            )
+            _inject_storage_state(context, storage_state)
+            page = context.pages[0] if context.pages else context.new_page()
 
-        # اگر صفحه اصلی لیست پروژه‌ها بود، روی دکمه New Project کلیک کن
-        _click_first_visible(
-            page,
-            [
-                "button:has-text('New project')",
-                "button:has-text('Create with Flow')",
-                "a:has-text('New project')",
-                "button:has-text('Get started')",
-            ],
-            timeout=4000,
-        )
-        time.sleep(4)
+            tracker.update(percent=30, stage="اتصال به Google Flow همراه با اکستنشن و نشست ذخیره‌شده...")
+            page.goto(FLOW_URL, wait_until="domcontentloaded", timeout=90000)
+            time.sleep(10)
 
-        auth_issue = _is_auth_or_captcha_screen(page)
-        if auth_issue:
-            shot = "flow_auth_needed.png"
-            page.screenshot(path=shot, full_page=False)
-            browser.close()
-            raise FlowAuthRequiredError(auth_issue, screenshot_path=shot)
-
-        # انتخاب حالت عمودی 9:16 در صورت وجود دکمه تنظیمات نسبت تصویر
-        _click_first_visible(page, ["button:has-text('Portrait')", "button:has-text('9:16')"], timeout=2000)
-
-        seen_video_urls = set()
-        captured_urls = []
-
-        def handle_response(resp):
-            try:
-                ct = (resp.headers.get("content-type") or "").lower()
-                u = resp.url
-                if ("video/mp4" in ct or ".mp4" in u.lower()) and u not in seen_video_urls:
-                    if not any(skip in u.lower() for skip in ["promo", "intro", "landing", "static"]):
-                        captured_urls.append(u)
-            except Exception:
-                pass
-
-        page.on("response", handle_response)
-
-        # ثبت ویدیوهای موجود قبل از شروع تا اشتباهی دانلود نشوند
-        try:
-            for el in page.locator("video").all():
-                src = el.get_attribute("src")
-                if src:
-                    seen_video_urls.add(src)
-        except Exception:
-            pass
-
-        for idx in range(start_index, total_scenes):
-            tracker.check_cancelled()
-            sc = scenes[idx]
-            base_pct = 32 + int((idx / total_scenes) * 48)
-            tracker.update(percent=base_pct, stage=f"ارسال پرامپت سکانس {idx + 1} از {total_scenes} به Google Flow...")
-
-            full_prompt = f"{anchor}. {sc['video_prompt']}" if anchor else sc["video_prompt"]
-            full_prompt += " Vertical 9:16 portrait cinematic shot, no text, no watermark."
-
-            if not _fill_prompt_box(page, full_prompt):
-                shot = "flow_ui_changed.png"
+            issue = _is_auth_or_region_screen(page)
+            if issue:
+                shot = "flow_auth_needed.png"
                 page.screenshot(path=shot, full_page=False)
-                browser.close()
-                raise FlowAuthRequiredError(
-                    "کادر وارد کردن پرامپت در صفحه Flow پیدا نشد (ممکن است نیاز به تایید صفحه خوش‌آمدگویی یا ورود مجدد باشد).",
-                    screenshot_path=shot,
-                )
+                context.close()
+                raise FlowAuthRequiredError(issue, screenshot_path=shot)
 
-            captured_urls.clear()
-            clicked_gen = _click_first_visible(
+            _click_first_visible(
                 page,
                 [
-                    "button[aria-label*='Generate' i]",
-                    "button[aria-label*='Create' i]",
-                    "button[aria-label*='Submit' i]",
-                    "button:has-text('Generate')",
-                    "button:has-text('Create')",
+                    "button:has-text('New project')",
+                    "button:has-text('Create with Flow')",
+                    "a:has-text('New project')",
+                    "button:has-text('Get started')",
                 ],
                 timeout=4000,
             )
-            if not clicked_gen:
-                page.keyboard.press("Enter")
+            time.sleep(5)
 
-            # انتظار تا آماده شدن ویدیوی سکانس فعلی (حداکثر ۳ دقیقه برای هر سکانس)
-            new_video_url = None
-            for tick in range(45):
-                tracker.check_cancelled()
-                time.sleep(4)
-                cur_pct = min(80, base_pct + int((tick / 45) * (48 / total_scenes)))
-                tracker.update(
-                    percent=cur_pct,
-                    stage=f"در حال ساخت سکانس {idx + 1} از {total_scenes} در Google Flow...",
-                )
+            issue = _is_auth_or_region_screen(page)
+            if issue:
+                shot = "flow_auth_needed.png"
+                page.screenshot(path=shot, full_page=False)
+                context.close()
+                raise FlowAuthRequiredError(issue, screenshot_path=shot)
 
-                # بررسی خطای تمام شدن اعتبار یا کپچا وسط کار
-                auth_issue = _is_auth_or_captcha_screen(page)
-                if auth_issue:
-                    shot = "flow_mid_auth.png"
-                    page.screenshot(path=shot, full_page=False)
-                    browser.close()
-                    raise FlowAuthRequiredError(auth_issue, screenshot_path=shot)
+            _click_first_visible(page, ["button:has-text('Portrait')", "button:has-text('9:16')"], timeout=2000)
 
-                # روش ۱: گرفتن لینک MP4 از ترافیک شبکه
-                if captured_urls:
-                    new_video_url = captured_urls[-1]
-                    seen_video_urls.add(new_video_url)
-                    break
+            seen_video_urls = set()
+            captured_urls = []
 
-                # روش ۲: بررسی تگ <video> جدید در صفحه
+            def handle_response(resp):
                 try:
-                    for el in page.locator("video").all():
-                        src = el.get_attribute("src")
-                        if src and src.startswith("http") and src not in seen_video_urls:
-                            new_video_url = src
-                            seen_video_urls.add(src)
-                            break
-                    if new_video_url:
-                        break
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    u = resp.url
+                    if ("video/mp4" in ct or ".mp4" in u.lower()) and u not in seen_video_urls:
+                        if not any(skip in u.lower() for skip in ["promo", "intro", "landing", "static"]):
+                            captured_urls.append(u)
                 except Exception:
                     pass
 
-            if not new_video_url:
-                shot = f"flow_timeout_scene_{idx + 1}.png"
-                page.screenshot(path=shot, full_page=False)
-                browser.close()
-                raise FlowAuthRequiredError(
-                    f"سکانس {idx + 1} در زمان مقرر آماده نشد (اسکرین‌شات وضعیت صفحه Flow ارسال شد).",
-                    screenshot_path=shot,
+            page.on("response", handle_response)
+
+            try:
+                for el in page.locator("video").all():
+                    src = el.get_attribute("src")
+                    if src:
+                        seen_video_urls.add(src)
+            except Exception:
+                pass
+
+            for idx in range(start_index, total_scenes):
+                tracker.check_cancelled()
+                sc = scenes[idx]
+                base_pct = 32 + int((idx / total_scenes) * 48)
+                tracker.update(percent=base_pct, stage=f"ارسال پرامپت سکانس {idx + 1} از {total_scenes} به Google Flow...")
+
+                full_prompt = f"{anchor}. {sc['video_prompt']}" if anchor else sc["video_prompt"]
+                full_prompt += " Vertical 9:16 portrait cinematic shot, no text, no watermark."
+
+                if not _fill_prompt_box(page, full_prompt):
+                    shot = "flow_ui_changed.png"
+                    page.screenshot(path=shot, full_page=False)
+                    context.close()
+                    raise FlowAuthRequiredError(
+                        "کادر وارد کردن پرامپت در صفحه Flow پیدا نشد.",
+                        screenshot_path=shot,
+                    )
+
+                captured_urls.clear()
+                clicked_gen = _click_first_visible(
+                    page,
+                    [
+                        "button[aria-label*='Generate' i]",
+                        "button[aria-label*='Create' i]",
+                        "button[aria-label*='Submit' i]",
+                        "button:has-text('Generate')",
+                        "button:has-text('Create')",
+                    ],
+                    timeout=4000,
                 )
+                if not clicked_gen:
+                    page.keyboard.press("Enter")
 
-            # دانلود فایل ویدیو با کوکی‌های همین نشست
-            out_mp4 = f"story_raw_{idx}.mp4"
-            dl_resp = context.request.get(new_video_url, timeout=120000)
-            if dl_resp.status != 200:
-                vid_bytes = requests.get(new_video_url, timeout=120).content
-            else:
-                vid_bytes = dl_resp.body()
+                new_video_url = None
+                for tick in range(45):
+                    tracker.check_cancelled()
+                    time.sleep(4)
+                    cur_pct = min(80, base_pct + int((tick / 45) * (48 / total_scenes)))
+                    tracker.update(
+                        percent=cur_pct,
+                        stage=f"در حال ساخت سکانس {idx + 1} از {total_scenes} در Google Flow...",
+                    )
 
-            with open(out_mp4, "wb") as f:
-                f.write(vid_bytes)
+                    issue = _is_auth_or_region_screen(page)
+                    if issue:
+                        shot = "flow_mid_auth.png"
+                        page.screenshot(path=shot, full_page=False)
+                        context.close()
+                        raise FlowAuthRequiredError(issue, screenshot_path=shot)
 
-            on_scene_ready(idx, out_mp4)
+                    if captured_urls:
+                        new_video_url = captured_urls[-1]
+                        seen_video_urls.add(new_video_url)
+                        break
 
-        # ذخیره نشست تازه‌شده در Supabase برای تمدید خودکار
-        refreshed_state = context.storage_state()
-        _save_storage_state(supabase, refreshed_state)
-        browser.close()
+                    try:
+                        for el in page.locator("video").all():
+                            src = el.get_attribute("src")
+                            if src and src.startswith("http") and src not in seen_video_urls:
+                                new_video_url = src
+                                seen_video_urls.add(src)
+                                break
+                        if new_video_url:
+                            break
+                    except Exception:
+                        pass
+
+                if not new_video_url:
+                    shot = f"flow_timeout_scene_{idx + 1}.png"
+                    page.screenshot(path=shot, full_page=False)
+                    context.close()
+                    raise FlowAuthRequiredError(
+                        f"سکانس {idx + 1} در زمان مقرر آماده نشد.",
+                        screenshot_path=shot,
+                    )
+
+                out_mp4 = f"story_raw_{idx}.mp4"
+                dl_resp = context.request.get(new_video_url, timeout=120000)
+                vid_bytes = dl_resp.body() if dl_resp.status == 200 else requests.get(new_video_url, timeout=120).content
+                with open(out_mp4, "wb") as f:
+                    f.write(vid_bytes)
+
+                on_scene_ready(idx, out_mp4)
+
+            _save_storage_state(supabase, context.storage_state())
+            context.close()
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
