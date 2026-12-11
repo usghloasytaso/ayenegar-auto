@@ -44,4 +44,6 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           COLAB_NOTEBOOK_URL: ${{ secrets.COLAB_NOTEBOOK_URL }}
           COLAB_COOKIES_JSON: ${{ secrets.COLAB_COOKIES_JSON }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: python colab_runner.py
