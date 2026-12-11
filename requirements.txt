@@ -6,3 +6,4 @@ supabase
 Pillow==9.5.0
 arabic-reshaper
 python-bidi
+patchright
