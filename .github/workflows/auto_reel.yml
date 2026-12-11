@@ -26,11 +26,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install FFmpeg, Fonts & Dependencies
+      - name: Install FFmpeg, HarfBuzz/Raqm, Fonts & Dependencies
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg
-          sudo curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf" -o /usr/share/fonts/Amiri-Bold.ttf || true
-          sudo curl -fsSL "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf" -o /usr/share/fonts/Vazirmatn-Bold.ttf || true
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libraqm0 libfribidi0 libharfbuzz0b fonts-vazirmatn fonts-hosny-amiri || sudo apt-get install -y ffmpeg libraqm0 libfribidi0 libharfbuzz0b
+          sudo mkdir -p /usr/share/fonts/truetype/custom
+          sudo curl -fsSL "https://cdn.jsdelivr.net/gh/rastikerdar/vazirmatn@v33.003/fonts/ttf/Vazirmatn-Bold.ttf" -o /usr/share/fonts/truetype/custom/Vazirmatn-Bold.ttf || true
+          sudo curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf" -o /usr/share/fonts/truetype/custom/Amiri-Bold.ttf || true
           sudo fc-cache -fv
           pip install -r requirements.txt
       - name: Run Multi-Page Pipeline
