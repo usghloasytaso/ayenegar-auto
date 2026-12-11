@@ -24,6 +24,9 @@ from moviepy.editor import (
     concatenate_audioclips,
 )
 
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.LANCZOS
+
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
@@ -48,6 +51,7 @@ STYLE_PROMPTS = {
 
 
 def get_page_recipients(page):
+    """استخراج لیست تمام مدیران ارشد سیستم، مالک پیج و مدیران فرعی همان پیج"""
     recipients = {SUPER_ADMIN_CHAT_ID}
     if page.get("owner_chat_id"):
         recipients.add(int(page["owner_chat_id"]))
@@ -69,6 +73,8 @@ def get_page_recipients(page):
 
 
 class LiveProgressTracker:
+    """مدیریت پیام زنده پیشرفت کار در تلگرام برای تمام مدیران مجاز پیج همراه با دکمه لغو"""
+
     def __init__(self, page_id, page_handle, recipient_chat_ids):
         self.page_id = page_id
         self.page_handle = page_handle
@@ -212,9 +218,11 @@ class LiveProgressTracker:
 
 
 def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_mode=True):
+    """فراخوانی مدل‌های Gemini روی v1beta با تلاش مجدد خودکار در شلوغی سرور و کشف خودکار مدل فعال"""
     models = [
+        "gemini-2.5-pro",
         "gemini-3.1-pro-preview",
-        "gemini-3-pro-preview",
+        "gemini-2.5-flash",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
         "gemini-2.5-flash-lite"
@@ -223,19 +231,47 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_
     cfg = {"response_mime_type": "application/json"} if json_mode else None
 
     for idx, model_name in enumerate(models):
-        try:
-            if tracker:
-                label = "نگارش سناریو با هوش مصنوعی..." if idx == 0 else f"نگارش سناریو با مدل پشتیبان ({model_name})..."
-                tracker.update(percent=stage_base_percent + idx * 2, stage=label, retry_note="")
-            res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
-            return json.loads(res.text) if json_mode else res.text.strip()
-        except InterruptedError:
-            raise
-        except Exception as e:
-            errors_log.append(f"{model_name}: {str(e)[:120]}")
-            if idx < len(models) - 1:
-                time.sleep(4)
-    raise RuntimeError("تمام مدل‌های Gemini خطا دادند:\n" + "\n".join(errors_log))
+        for attempt in range(2):
+            try:
+                if tracker:
+                    label = (
+                        "نگارش سناریو با هوش مصنوعی..."
+                        if idx == 0 and attempt == 0
+                        else f"نگارش سناریو با {model_name} (تلاش {attempt + 1})..."
+                    )
+                    tracker.update(percent=min(38, stage_base_percent + idx * 2), stage=label, retry_note="")
+                res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
+                return json.loads(res.text) if json_mode else res.text.strip()
+            except InterruptedError:
+                raise
+            except Exception as e:
+                err_str = str(e)
+                errors_log.append(f"{model_name}: {err_str[:110]}")
+                if "404" in err_str or "NOT_FOUND" in err_str:
+                    break
+                if attempt == 0:
+                    time.sleep(8)
+
+    # پشتیبان نهایی: یافتن خودکار مدل‌های فعال حساب در صورت تغییر نام مدل‌ها
+    try:
+        for m in client.models.list():
+            m_name = getattr(m, "name", "").replace("models/", "")
+            if "gemini" in m_name and not any(x in m_name for x in ["embedding", "imagen", "veo", "tts", "aqa"]):
+                try:
+                    if tracker:
+                        tracker.update(percent=39, stage=f"اتصال خودکار به مدل فعال ({m_name})...", retry_note="")
+                    res = client.models.generate_content(model=m_name, contents=prompt, config=cfg)
+                    return json.loads(res.text) if json_mode else res.text.strip()
+                except InterruptedError:
+                    raise
+                except Exception as e:
+                    errors_log.append(f"auto-{m_name}: {str(e)[:90]}")
+    except InterruptedError:
+        raise
+    except Exception:
+        pass
+
+    raise RuntimeError("تمام مدل‌های Gemini خطا دادند:\n" + "\n".join(errors_log[-4:]))
 
 
 def is_page_owner_active(page):
@@ -256,6 +292,7 @@ def is_page_owner_active(page):
 
 
 def run_daily_analytics_for_page(page, recipients):
+    """اجرای تحلیل روزانه خودکار برای هر پیج فعال و ارسال گزارش در تلگرام"""
     anl_url = (page.get("make_analytics_url") or (DEFAULT_MAKE_ANALYTICS_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
     live_stats = "وب‌هوک آمار Make ثبت نشده است."
     if anl_url.startswith("http"):
@@ -288,12 +325,19 @@ def run_daily_analytics_for_page(page, recipients):
         for cid in recipients:
             requests.post(
                 f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+                json={
+                    "chat_id": cid,
+                    "text": msg,
+                    "parse_mode": "HTML",
+                    "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]}
+                },
                 timeout=15
             )
     except Exception:
         pass
 
+
+# ================= پایپ‌لاین پیج‌های داستانی ۶ سکانسی =================
 
 def prepare_story_for_gpu(page, tracker):
     custom_topic = (page.get("custom_topic") or "").strip()
@@ -340,7 +384,7 @@ def prepare_story_for_gpu(page, tracker):
     scenes = data["scenes"][:6]
     pub_url = (page.get("make_publish_url") or DEFAULT_MAKE_PUBLISH_URL).strip()
 
-    # لغو سفارش‌های قدیمی نیمه‌کاره تا فقط همین داستان جدید اجرا شود
+    # لغو سفارش‌های قدیمی معلق تا فقط همین داستان جدید اجرا شود
     supabase.table("story_jobs").update({"status": "cancelled"}).in_("status", ["pending_gpu", "processing_gpu"]).execute()
 
     tracker.update(percent=85, topic=data["topic"], stage="ثبت سناریو و اتصال خودکار به سرور گرافیکی...")
@@ -359,7 +403,7 @@ def prepare_story_for_gpu(page, tracker):
         f"✅ <b>سناریوی ۶ سکانسی برای {html.escape(page['handle'])} آماده شد!</b>\n"
         "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
         f"📌 <b>عنوان داستان:</b> {html.escape(data['topic'])}\n"
-        f"⚙️ <b>وضعیت بعدی:</b> سرور گرافیکی (GPU) به صورت <b>کاملاً خودکار</b> تا لحظاتی دیگر متصل می‌شود و ساخت ویدیو را شروع می‌کند.\n\n"
+        f"⚙️ <b>وضعیت بعدی:</b> سرور گرافیکی (GPU) به صورت <b>خودکار</b> تا لحظاتی دیگر متصل می‌شود و ساخت ویدیو را شروع می‌کند.\n\n"
         "<i>نیازی به انجام هیچ کاری نیست؛ گزارش درصد ساخت ویدیو تا لحظاتی دیگر ارسال می‌شود.</i>"
     )
     cancel_buttons = [
@@ -368,6 +412,8 @@ def prepare_story_for_gpu(page, tracker):
     ]
     tracker.complete(summary, custom_buttons=cancel_buttons)
 
+
+# ================= پایپ‌لاین پیج‌های قرآنی =================
 
 def _find_font(patterns, size):
     for pat in patterns:
@@ -463,7 +509,7 @@ def run_quran_page(page, tracker):
     تو مدیر محتوای پیج «{page['handle']}» هستی. {topic_rule}
     قوانین:
     1. یک آیه واحد (حداکثر ۲۰ کلمه عربی) انتخاب کن و شماره سوره (surah_number) و آیه (ayah_number) را دقیق بده.
-    2. در "narration_vocalized" متن نریشن فارسی (۴۰ تا ۵۵ کلمه) را با **اعراب‌گذاری کامل فارسی** بنویس.
+    2. در "narration_vocalized" متن نریشن فارسی (۴۰ تا ۵۵ کلمه) را با **اعراب‌گذاری کامل فارسی** (کسره اضافه ـِ، فتحه ـَ، ضمه ـُ، تشدید ـّ) و مکث‌های طبیعی بنویس.
     3. در "narration_clean" همان متن را بدون اعراب بنویس.
     4. دقیقاً {scene_count} پرامپت انگلیسی بدون چهره پیامبران با این سبک بساز: {style_desc}
 
