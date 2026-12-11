@@ -3,7 +3,12 @@ name: Ayenegar Auto Reels
 on:
   schedule:
     - cron: '30 15 * * *' # هر روز ساعت ۱۹:۰۰ به وقت ایران
-  workflow_dispatch: # اجرای دستی از پنل وب و ربات تلگرام
+  workflow_dispatch:
+    inputs:
+      page_id:
+        description: 'Target Page ID'
+        required: false
+        default: ''
 
 jobs:
   build_and_publish:
@@ -20,7 +25,7 @@ jobs:
           sudo curl -fsSL "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf" -o /usr/share/fonts/Vazirmatn-Bold.ttf || true
           sudo fc-cache -fv
           pip install -r requirements.txt
-      - name: Run Ayenegar Pipeline
+      - name: Run Multi-Page Pipeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -29,4 +34,5 @@ jobs:
           MAKE_ANALYTICS_WEBHOOK_URL: ${{ secrets.MAKE_ANALYTICS_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TARGET_PAGE_ID: ${{ github.event.inputs.page_id }}
         run: python pipeline.py
