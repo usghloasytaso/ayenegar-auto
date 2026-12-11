@@ -18,15 +18,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Install FFmpeg, Playwright & Dependencies
+      - name: Install FFmpeg, Fonts & Dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           sudo curl -fsSL "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Bold.ttf" -o /usr/share/fonts/Amiri-Bold.ttf || true
           sudo curl -fsSL "https://raw.githubusercontent.com/rastikerdar/vazirmatn/master/fonts/ttf/Vazirmatn-Bold.ttf" -o /usr/share/fonts/Vazirmatn-Bold.ttf || true
           sudo fc-cache -fv
-          pip install -r requirements.txt playwright
-          playwright install chromium
-          playwright install-deps chromium
+          pip install -r requirements.txt
       - name: Run Multi-Page Pipeline
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -36,14 +34,7 @@ jobs:
           MAKE_ANALYTICS_WEBHOOK_URL: ${{ secrets.MAKE_ANALYTICS_WEBHOOK_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          REPLICATE_API_TOKEN: ${{ secrets.REPLICATE_API_TOKEN }}
+          VIDEO_MODEL_SLUG: ${{ secrets.VIDEO_MODEL_SLUG }}
           TARGET_PAGE_ID: ${{ github.event.inputs.page_id }}
-        run: python pipeline.py
-      - name: Trigger & Keep Alive Remote Colab GPU
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          COLAB_NOTEBOOK_URL: ${{ secrets.COLAB_NOTEBOOK_URL }}
-          COLAB_COOKIES_JSON: ${{ secrets.COLAB_COOKIES_JSON }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python -u colab_runner.py
+        run: python -u pipeline.py
