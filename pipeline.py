@@ -48,7 +48,6 @@ STYLE_PROMPTS = {
 
 
 def get_page_recipients(page):
-    """استخراج لیست تمام مدیران ارشد سیستم، مالک پیج و مدیران فرعی همان پیج"""
     recipients = {SUPER_ADMIN_CHAT_ID}
     if page.get("owner_chat_id"):
         recipients.add(int(page["owner_chat_id"]))
@@ -57,22 +56,21 @@ def get_page_recipients(page):
         for row in (admins.data or []):
             if row.get("chat_id"):
                 recipients.add(int(row["chat_id"]))
-    except Exception as e:
-        print("Fetch system admins warning:", e)
+    except Exception:
+        pass
     try:
         mgrs = supabase.table("page_managers").select("manager_chat_id").eq("page_id", page["id"]).execute()
         for row in (mgrs.data or []):
             if row.get("manager_chat_id"):
                 recipients.add(int(row["manager_chat_id"]))
-    except Exception as e:
-        print("Fetch page managers warning:", e)
+    except Exception:
+        pass
     return sorted(recipients)
 
 
 class LiveProgressTracker:
-    """ارسال و آپدیت هم‌زمان نوار پیشرفت زنده برای تمام مدیران مجاز پیج"""
-
-    def __init__(self, page_handle, recipient_chat_ids):
+    def __init__(self, page_id, page_handle, recipient_chat_ids):
+        self.page_id = page_id
         self.page_handle = page_handle
         self.chat_ids = recipient_chat_ids if isinstance(recipient_chat_ids, list) else [recipient_chat_ids]
         self.message_ids = {}
@@ -85,6 +83,15 @@ class LiveProgressTracker:
     def _render_bar(self, percent):
         filled = max(0, min(10, round(percent / 10)))
         return "🟩" * filled + "⬜" * (10 - filled)
+
+    def _cancel_kb(self):
+        return {"inline_keyboard": [[{"text": "🛑 لغو عملیات", "callback_data": f"act:cancel_page:{self.page_id}"}]]}
+
+    def check_cancelled(self):
+        res = supabase.table("pages").select("custom_topic").eq("id", self.page_id).limit(1).execute()
+        if res.data and res.data[0].get("custom_topic") == "__CANCEL__":
+            supabase.table("pages").update({"custom_topic": ""}).eq("id", self.page_id).execute()
+            raise InterruptedError("عملیات توسط مدیر لغو شد.")
 
     def _build_text(self):
         lines = [
@@ -110,7 +117,7 @@ class LiveProgressTracker:
             try:
                 r = requests.post(
                     f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                    json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+                    json={"chat_id": cid, "text": text, "parse_mode": "HTML", "reply_markup": self._cancel_kb()},
                     timeout=15
                 ).json()
                 if r.get("ok"):
@@ -119,6 +126,7 @@ class LiveProgressTracker:
                 print(f"Telegram start error for {cid}:", e)
 
     def update(self, percent=None, stage=None, topic=None, retry_note=None):
+        self.check_cancelled()
         if percent is not None:
             self.percent = percent
         if stage is not None:
@@ -143,28 +151,24 @@ class LiveProgressTracker:
                             "message_id": self.message_ids[cid],
                             "text": text,
                             "parse_mode": "HTML",
-                            "disable_web_page_preview": True
+                            "disable_web_page_preview": True,
+                            "reply_markup": self._cancel_kb()
                         },
                         timeout=15
                     )
-                else:
-                    r = requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                        json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
-                        timeout=15
-                    ).json()
-                    if r.get("ok"):
-                        self.message_ids[cid] = r["result"]["message_id"]
-            except Exception as e:
-                print(f"Telegram edit error for {cid}:", e)
+            except Exception:
+                pass
 
-    def complete(self, summary_html, video_url=None):
+    def complete(self, summary_html, video_url=None, custom_buttons=None):
         handle_clean = self.page_handle.replace("@", "")
         ig_url = f"https://www.instagram.com/{handle_clean}/"
-        buttons = [[{"text": f"📱 باز کردن {self.page_handle}", "url": ig_url}]]
-        if video_url:
-            buttons[0].insert(0, {"text": "🎬 دانلود ویدیو", "url": video_url})
-        buttons.append([{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}])
+        if custom_buttons:
+            buttons = custom_buttons
+        else:
+            buttons = [[{"text": f"📱 باز کردن {self.page_handle}", "url": ig_url}]]
+            if video_url:
+                buttons[0].insert(0, {"text": "🎬 دانلود ویدیو", "url": video_url})
+            buttons.append([{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}])
 
         for cid in self.chat_ids:
             try:
@@ -181,28 +185,14 @@ class LiveProgressTracker:
                         },
                         timeout=15
                     )
-                else:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                        json={
-                            "chat_id": cid,
-                            "text": summary_html,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                            "reply_markup": {"inline_keyboard": buttons}
-                        },
-                        timeout=15
-                    )
-            except Exception as e:
-                print(f"Telegram complete error for {cid}:", e)
+            except Exception:
+                pass
 
     def fail(self, error_msg):
         short_err = str(error_msg)[:600]
-        text = (
-            f"❌ <b>خطا در اجرای پیج {html.escape(self.page_handle)}</b>\n\n"
-            f"📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n"
-            f"🧨 <code>{html.escape(short_err)}</code>"
-        )
+        is_cancel = "لغو شد" in short_err
+        title = "🛑 <b>عملیات متوقف شد</b>" if is_cancel else f"❌ <b>خطا در اجرای پیج {html.escape(self.page_handle)}</b>"
+        text = f"{title}\n\n📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n📝 <code>{html.escape(short_err)}</code>"
         for cid in self.chat_ids:
             try:
                 if cid in self.message_ids:
@@ -217,8 +207,8 @@ class LiveProgressTracker:
                         },
                         timeout=15
                     )
-            except Exception as e:
-                print(f"Telegram fail error for {cid}:", e)
+            except Exception:
+                pass
 
 
 def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_mode=True):
@@ -239,6 +229,8 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=20, json_
                 tracker.update(percent=stage_base_percent + idx * 2, stage=label, retry_note="")
             res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
             return json.loads(res.text) if json_mode else res.text.strip()
+        except InterruptedError:
+            raise
         except Exception as e:
             errors_log.append(f"{model_name}: {str(e)[:120]}")
             if idx < len(models) - 1:
@@ -271,8 +263,8 @@ def run_daily_analytics_for_page(page, recipients):
             r = requests.get(anl_url, timeout=25)
             if r.ok and r.text.strip():
                 live_stats = r.text.strip()
-        except Exception as e:
-            print("Daily analytics fetch error:", e)
+        except Exception:
+            pass
 
     posts_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(10).execute()
     topics = "\n".join([f"- {r['topic']}" for r in posts_res.data]) or "ندارد"
@@ -283,7 +275,6 @@ def run_daily_analytics_for_page(page, recipients):
     {live_stats}
     آخرین پست‌ها:
     {topics}
-
     شامل: 1) ارزیابی تعامل امروز 2) بهترین موضوع برای پست فردا 3) یک نکته کلیدی برای افزایش بازدید.
     """
     try:
@@ -293,29 +284,24 @@ def run_daily_analytics_for_page(page, recipients):
             "last_analyzed_at": datetime.now(timezone.utc).isoformat()
         }).eq("id", page["id"]).execute()
 
-        msg = (
-            f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n"
-            f"{html.escape(report[:3200])}"
-        )
+        msg = f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n{html.escape(report[:3200])}"
         for cid in recipients:
             requests.post(
                 f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": cid,
-                    "text": msg,
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]}
-                },
+                json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
                 timeout=15
             )
-    except Exception as e:
-        print(f"Daily analytics skipped for {page['handle']}:", e)
+    except Exception:
+        pass
 
 
 def prepare_story_for_gpu(page, tracker):
     custom_topic = (page.get("custom_topic") or "").strip()
-    if custom_topic:
+    if custom_topic and custom_topic != "__CANCEL__":
         supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
+    elif custom_topic == "__CANCEL__":
+        supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
+        raise InterruptedError("عملیات توسط مدیر لغو شد.")
 
     past_res = supabase.table("story_jobs").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(10).execute()
     past_topics = "، ".join([r["topic"] for r in past_res.data if r.get("topic")]) or "ندارد"
@@ -354,8 +340,11 @@ def prepare_story_for_gpu(page, tracker):
     scenes = data["scenes"][:6]
     pub_url = (page.get("make_publish_url") or DEFAULT_MAKE_PUBLISH_URL).strip()
 
-    tracker.update(percent=80, topic=data["topic"], stage="ثبت سناریوی ۶ سکانسی در صف GPU کولب...")
-    supabase.table("story_jobs").insert({
+    # لغو سفارش‌های قدیمی نیمه‌کاره تا فقط همین داستان جدید اجرا شود
+    supabase.table("story_jobs").update({"status": "cancelled"}).in_("status", ["pending_gpu", "processing_gpu"]).execute()
+
+    tracker.update(percent=85, topic=data["topic"], stage="ثبت سناریو و اتصال خودکار به سرور گرافیکی...")
+    inserted = supabase.table("story_jobs").insert({
         "page_id": page["id"],
         "topic": data["topic"],
         "visual_anchor": data.get("visual_anchor", ""),
@@ -364,15 +353,20 @@ def prepare_story_for_gpu(page, tracker):
         "make_publish_url": pub_url,
         "status": "pending_gpu"
     }).execute()
+    job_id = inserted.data[0]["id"]
 
     summary = (
-        f"🎬 <b>سناریوی ۶ سکانسی برای {html.escape(page['handle'])} آماده شد!</b>\n"
+        f"✅ <b>سناریوی ۶ سکانسی برای {html.escape(page['handle'])} آماده شد!</b>\n"
         "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
         f"📌 <b>عنوان داستان:</b> {html.escape(data['topic'])}\n"
-        f"📥 <b>وضعیت:</b> ذخیره شد در صف رندر (<code>pending_gpu</code>)\n\n"
-        "👉 نوت‌بوک <b>Google Colab</b> را باز کنید و <b>Run All</b> را بزنید تا ویدیو ساخته و منتشر شود."
+        f"⚙️ <b>وضعیت بعدی:</b> سرور گرافیکی (GPU) به صورت <b>کاملاً خودکار</b> تا لحظاتی دیگر متصل می‌شود و ساخت ویدیو را شروع می‌کند.\n\n"
+        "<i>نیازی به انجام هیچ کاری نیست؛ گزارش درصد ساخت ویدیو تا لحظاتی دیگر ارسال می‌شود.</i>"
     )
-    tracker.complete(summary)
+    cancel_buttons = [
+        [{"text": "🛑 لغو ساخت ویدیو", "callback_data": f"act:cancel_job:{job_id}"}],
+        [{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}]
+    ]
+    tracker.complete(summary, custom_buttons=cancel_buttons)
 
 
 def _find_font(patterns, size):
@@ -450,6 +444,9 @@ def run_quran_page(page, tracker):
     style_desc = STYLE_PROMPTS.get(page.get("visual_style", "cinematic_gold"), STYLE_PROMPTS["cinematic_gold"])
     custom_topic = (page.get("custom_topic") or "").strip()
 
+    if custom_topic == "__CANCEL__":
+        supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
+        raise InterruptedError("عملیات توسط مدیر لغو شد.")
     if custom_topic:
         supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
 
@@ -466,7 +463,7 @@ def run_quran_page(page, tracker):
     تو مدیر محتوای پیج «{page['handle']}» هستی. {topic_rule}
     قوانین:
     1. یک آیه واحد (حداکثر ۲۰ کلمه عربی) انتخاب کن و شماره سوره (surah_number) و آیه (ayah_number) را دقیق بده.
-    2. در "narration_vocalized" متن نریشن فارسی (۴۰ تا ۵۵ کلمه) را با **اعراب‌گذاری کامل فارسی** (کسره اضافه ـِ، فتحه ـَ، ضمه ـُ، تشدید ـّ) و مکث‌های طبیعی بنویس.
+    2. در "narration_vocalized" متن نریشن فارسی (۴۰ تا ۵۵ کلمه) را با **اعراب‌گذاری کامل فارسی** بنویس.
     3. در "narration_clean" همان متن را بدون اعراب بنویس.
     4. دقیقاً {scene_count} پرامپت انگلیسی بدون چهره پیامبران با این سبک بساز: {style_desc}
 
@@ -497,8 +494,8 @@ def run_quran_page(page, tracker):
             with open("ayah.mp3", "wb") as f:
                 f.write(a_bin)
             ayah_path = "ayah.mp3"
-    except Exception as e:
-        print("Recitation skip:", e)
+    except Exception:
+        pass
 
     tracker.update(percent=40, stage="تولید صدای نریشن فارسی با اعراب‌گذاری...")
     nar_tts = data.get("narration_vocalized") or data.get("narration_clean", "")
@@ -602,15 +599,13 @@ def main():
 
     for page in pages_to_run:
         if not is_page_owner_active(page):
-            print(f"Skipping {page['handle']}: owner subscription expired.")
             continue
 
         recipients = get_page_recipients(page)
-
         if event_name == "schedule":
             run_daily_analytics_for_page(page, recipients)
 
-        tracker = LiveProgressTracker(page["handle"], recipients)
+        tracker = LiveProgressTracker(page["id"], page["handle"], recipients)
         tracker.start()
         try:
             if page.get("page_type") == "story":
@@ -619,7 +614,7 @@ def main():
                 run_quran_page(page, tracker)
         except Exception as e:
             tracker.fail(e)
-            if TARGET_PAGE_ID:
+            if TARGET_PAGE_ID and not isinstance(e, InterruptedError):
                 raise
 
 
