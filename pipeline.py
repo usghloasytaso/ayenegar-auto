@@ -25,12 +25,11 @@ from moviepy.editor import (
     concatenate_audioclips,
     vfx,
 )
+from flow_browser import render_scenes_with_flow, FlowAuthRequiredError
 
-# سازگاری نسخه‌های جدید Pillow با MoviePy 1.0.3
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.LANCZOS
 
-# ================= متغیرهای محیطی (GitHub Secrets) =================
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_KEY"]
@@ -38,9 +37,9 @@ DEFAULT_MAKE_PUBLISH_URL = os.environ.get("MAKE_PUBLISH_WEBHOOK_URL", "")
 DEFAULT_MAKE_ANALYTICS_URL = os.environ.get("MAKE_ANALYTICS_WEBHOOK_URL", "")
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 SUPER_ADMIN_CHAT_ID = int(os.environ["TG_CHAT_ID"])
-REPLICATE_API_TOKEN = os.environ.get("REPLICATE_API_TOKEN", "").strip()
-VIDEO_MODEL_SLUG = (os.environ.get("VIDEO_MODEL_SLUG") or "wan-video/wan-2.2-t2v-fast").strip()
 TARGET_PAGE_ID = os.environ.get("TARGET_PAGE_ID", "").strip()
+TARGET_JOB_ID = os.environ.get("TARGET_JOB_ID", "").strip()
+STORY_ENGINE = (os.environ.get("STORY_ENGINE") or "flow").strip().lower()
 
 WORKER_IMAGE_URL = "https://ayenegar-panel.jacklony208080.workers.dev/api/image"
 
@@ -56,10 +55,7 @@ STYLE_PROMPTS = {
 }
 
 
-# ================= مدیریت دسترسی‌ها و پیام زنده تلگرام =================
-
 def get_page_recipients(page):
-    """استخراج آیدی عددی مدیر کل، تمام مدیران ارشد سیستم، مالک پیج و مدیران فرعی همان پیج"""
     recipients = {SUPER_ADMIN_CHAT_ID}
     if page.get("owner_chat_id"):
         recipients.add(int(page["owner_chat_id"]))
@@ -68,24 +64,23 @@ def get_page_recipients(page):
         for row in (admins.data or []):
             if row.get("chat_id"):
                 recipients.add(int(row["chat_id"]))
-    except Exception as e:
-        print("Fetch system admins warning:", e, flush=True)
+    except Exception:
+        pass
     try:
         mgrs = supabase.table("page_managers").select("manager_chat_id").eq("page_id", page["id"]).execute()
         for row in (mgrs.data or []):
             if row.get("manager_chat_id"):
                 recipients.add(int(row["manager_chat_id"]))
-    except Exception as e:
-        print("Fetch page managers warning:", e, flush=True)
+    except Exception:
+        pass
     return sorted(recipients)
 
 
 class LiveProgressTracker:
-    """نمایش هم‌زمان نوار پیشرفت ۰ تا ۱۰۰ درصد، هشدار تلاش مجدد و دکمه لغو برای تمام مدیران پیج"""
-
-    def __init__(self, page_id, page_handle, recipient_chat_ids):
+    def __init__(self, page_id, page_handle, recipient_chat_ids, job_id=""):
         self.page_id = page_id
         self.page_handle = page_handle
+        self.job_id = job_id
         self.chat_ids = recipient_chat_ids if isinstance(recipient_chat_ids, list) else [recipient_chat_ids]
         self.message_ids = {}
         self.percent = 0
@@ -99,9 +94,14 @@ class LiveProgressTracker:
         return "🟩" * filled + "⬜" * (10 - filled)
 
     def _cancel_kb(self):
-        return {"inline_keyboard": [[{"text": "🛑 لغو عملیات", "callback_data": f"act:cancel_page:{self.page_id}"}]]}
+        cb = f"act:cancel_job:{self.job_id}" if self.job_id else f"act:cancel_page:{self.page_id}"
+        return {"inline_keyboard": [[{"text": "🛑 لغو عملیات", "callback_data": cb}]]}
 
     def check_cancelled(self):
+        if self.job_id:
+            j_res = supabase.table("story_jobs").select("status").eq("id", self.job_id).limit(1).execute()
+            if j_res.data and j_res.data[0].get("status") == "cancelled":
+                raise InterruptedError("عملیات توسط مدیر لغو شد.")
         res = supabase.table("pages").select("custom_topic").eq("id", self.page_id).limit(1).execute()
         if res.data and res.data[0].get("custom_topic") == "__CANCEL__":
             supabase.table("pages").update({"custom_topic": ""}).eq("id", self.page_id).execute()
@@ -122,9 +122,9 @@ class LiveProgressTracker:
             lines.append(f"\n🚨 <b>هشدار / تلاش مجدد:</b>\n<code>{html.escape(self.retry_note)}</code>")
         return "\n".join(lines)
 
-    def start(self):
+    def start(self, stage="اتصال و بررسی تنظیمات پیج..."):
         self.percent = 5
-        self.stage = "اتصال و بررسی تنظیمات پیج..."
+        self.stage = stage
         text = self._build_text()
         self.last_text = text
         for cid in self.chat_ids:
@@ -170,16 +170,48 @@ class LiveProgressTracker:
                         },
                         timeout=15,
                     )
+            except Exception:
+                pass
+
+    def request_auth(self, job_id, reason, screenshot_path=""):
+        caption = (
+            f"🔐 <b>نیاز به تایید نشست Google Flow</b>\n\n"
+            f"📌 <b>داستان ذخیره‌شده:</b> {html.escape(self.topic)}\n"
+            f"⚠️ <b>علت توقف:</b> {html.escape(reason)}\n\n"
+            "۱) فایل <code>flow_connect.bat</code> را روی کامپیوتر اجرا کنید و لاگین شوید، سپس دکمه «ادامه ساخت» را بزنید.\n"
+            "۲) یا اگر می‌خواهید بدون معطلی همین الان با موتور جایگزین ساخته شود، دکمه دوم را بزنید:"
+        )
+        kb = {
+            "inline_keyboard": [
+                [{"text": "▶️ ادامه ساخت همین داستان (Flow)", "callback_data": f"act:resume_flow:{job_id}"}],
+                [{"text": "⚡ ادامه با موتور جایگزین (Cloudflare AI)", "callback_data": f"act:fallback_cf:{job_id}"}],
+                [{"text": "🛑 لغو این سفارش", "callback_data": f"act:cancel_job:{job_id}"}],
+            ]
+        }
+
+        for cid in self.chat_ids:
+            try:
+                if screenshot_path and os.path.exists(screenshot_path):
+                    with open(screenshot_path, "rb") as img:
+                        requests.post(
+                            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
+                            data={
+                                "chat_id": cid,
+                                "caption": caption[:1000],
+                                "parse_mode": "HTML",
+                                "reply_markup": json.dumps(kb),
+                            },
+                            files={"photo": img},
+                            timeout=30,
+                        )
                 else:
-                    r = requests.post(
+                    requests.post(
                         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                        json={"chat_id": cid, "text": text, "parse_mode": "HTML", "reply_markup": self._cancel_kb()},
+                        json={"chat_id": cid, "text": caption, "parse_mode": "HTML", "reply_markup": kb},
                         timeout=15,
-                    ).json()
-                    if r.get("ok"):
-                        self.message_ids[cid] = r["result"]["message_id"]
+                    )
             except Exception as e:
-                print(f"Telegram edit error ({cid}):", e, flush=True)
+                print(f"Telegram auth prompt error ({cid}):", e, flush=True)
 
     def complete(self, summary_html, video_url=None, video_file_path=None):
         handle_clean = self.page_handle.replace("@", "")
@@ -204,28 +236,11 @@ class LiveProgressTracker:
                         },
                         timeout=15,
                     )
-                else:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                        json={
-                            "chat_id": cid,
-                            "text": summary_html,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                            "reply_markup": {"inline_keyboard": buttons},
-                        },
-                        timeout=15,
-                    )
-
                 if video_file_path and os.path.exists(video_file_path):
                     with open(video_file_path, "rb") as vf:
                         requests.post(
                             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
-                            data={
-                                "chat_id": cid,
-                                "caption": f"🎬 <b>{html.escape(self.topic)}</b>",
-                                "parse_mode": "HTML",
-                            },
+                            data={"chat_id": cid, "caption": f"🎬 <b>{html.escape(self.topic)}</b>", "parse_mode": "HTML"},
                             files={"video": vf},
                             timeout=120,
                         )
@@ -236,11 +251,7 @@ class LiveProgressTracker:
         short_err = str(error_msg)[:600]
         is_cancel = "لغو شد" in short_err
         title = "🛑 <b>عملیات متوقف شد</b>" if is_cancel else f"❌ <b>خطا در اجرای پیج {html.escape(self.page_handle)}</b>"
-        text = (
-            f"{title}\n\n"
-            f"📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n"
-            f"📝 <code>{html.escape(short_err)}</code>"
-        )
+        text = f"{title}\n\n📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n📝 <code>{html.escape(short_err)}</code>"
         for cid in self.chat_ids:
             try:
                 if cid in self.message_ids:
@@ -255,11 +266,9 @@ class LiveProgressTracker:
                         },
                         timeout=15,
                     )
-            except Exception as e:
-                print(f"Telegram fail error ({cid}):", e, flush=True)
+            except Exception:
+                pass
 
-
-# ================= فراخوانی هوشمند Gemini با Fallback =================
 
 def _parse_json_response(raw_text):
     cleaned = (raw_text or "").strip()
@@ -274,7 +283,6 @@ def _parse_json_response(raw_text):
 
 
 def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_mode=True):
-    """فراخوانی مدل‌های Gemini روی v1beta با تلاش مجدد هوشمند در خطای 503/429 و کشف خودکار مدل فعال"""
     models = [
         "gemini-2.5-pro",
         "gemini-3.1-pro-preview",
@@ -306,33 +314,22 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     break
                 if attempt == 0:
-                    if tracker:
-                        tracker.update(retry_note=f"شلوغی موقت در {model_name}؛ تلاش مجدد تا ۸ ثانیه دیگر...")
                     time.sleep(8)
 
-    # پشتیبان نهایی: یافتن خودکار مدل‌های فعال حساب
     try:
         for m in client.models.list():
             m_name = getattr(m, "name", "").replace("models/", "")
             if "gemini" in m_name and not any(x in m_name for x in ["embedding", "imagen", "veo", "tts", "aqa"]):
                 try:
-                    if tracker:
-                        tracker.update(percent=29, stage=f"اتصال خودکار به مدل فعال ({m_name})...", retry_note="")
                     res = client.models.generate_content(model=m_name, contents=prompt, config=cfg)
                     return _parse_json_response(res.text) if json_mode else (res.text or "").strip()
-                except InterruptedError:
-                    raise
                 except Exception as e:
                     errors_log.append(f"auto-{m_name}: {str(e)[:90]}")
-    except InterruptedError:
-        raise
     except Exception:
         pass
 
     raise RuntimeError("تمام مدل‌های Gemini خطا دادند:\n" + "\n".join(errors_log[-4:]))
 
-
-# ================= بررسی اشتراک و تحلیل روزانه =================
 
 def is_page_owner_active(page):
     owner_id = page.get("owner_chat_id") or SUPER_ADMIN_CHAT_ID
@@ -347,8 +344,7 @@ def is_page_owner_active(page):
     exp = u.get("plan_expires_at")
     if not exp:
         return False
-    exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
-    return exp_dt > datetime.now(timezone.utc)
+    return datetime.fromisoformat(exp.replace("Z", "+00:00")) > datetime.now(timezone.utc)
 
 
 def run_daily_analytics_for_page(page, recipients):
@@ -359,20 +355,14 @@ def run_daily_analytics_for_page(page, recipients):
             r = requests.get(anl_url, timeout=25)
             if r.ok and r.text.strip():
                 live_stats = r.text.strip()
-        except Exception as e:
-            print("Daily analytics fetch warning:", e, flush=True)
-
+        except Exception:
+            pass
     posts_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(10).execute()
     topics = "\n".join([f"- {r['topic']}" for r in (posts_res.data or []) if r.get("topic")]) or "ندارد"
-
     prompt = f"""
-    تو تحلیلگر رشد اینستاگرام هستی. یک گزارش تحلیل روزانه کوتاه و کاربردی (حداکثر ۱۵۰۰ کاراکتر، بدون کاراکترهای # یا *) برای پیج «{page['handle']}» بنویس:
-    آمار تعامل Make.com:
-    {live_stats}
-    آخرین پست‌ها:
-    {topics}
-
-    شامل: 1) ارزیابی تعامل امروز 2) بهترین موضوع برای پست فردا 3) یک نکته کلیدی برای افزایش بازدید.
+    تو تحلیلگر رشد اینستاگرام هستی. یک گزارش تحلیل روزانه کوتاه و کاربردی (حداکثر ۱۵۰۰ کاراکتر، بدون # یا *) برای پیج «{page['handle']}» بنویس:
+    آمار تعامل Make.com: {live_stats}
+    آخرین پست‌ها: {topics}
     """
     try:
         report = call_gemini_with_fallback(prompt, tracker=None, json_mode=False)
@@ -380,24 +370,12 @@ def run_daily_analytics_for_page(page, recipients):
             "last_analytics_report": report,
             "last_analyzed_at": datetime.now(timezone.utc).isoformat(),
         }).eq("id", page["id"]).execute()
-
         msg = f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n{html.escape(report[:3200])}"
         for cid in recipients:
-            requests.post(
-                f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TG_BOT_TOKEN}/sendMessage",
-                json={
-                    "chat_id": cid,
-                    "text": msg,
-                    "parse_mode": "HTML",
-                    "reply_markup": {"inline_keyboard": [[{"text": "📊 تحلیل مجدد و جزئیات", "callback_data": f"anl:run:{page['id']}"}]]},
-                },
-                timeout=15,
-            )
-    except Exception as e:
-        print(f"Daily analytics skipped for {page['handle']}:", e, flush=True)
+            requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TG_BOT_TOKEN}/sendMessage", json={"chat_id": cid, "text": msg, "parse_mode": "HTML"}, timeout=15)
+    except Exception:
+        pass
 
-
-# ================= توابع مشترک فونت، متن فارسی و صوت =================
 
 def _find_font(patterns, size):
     for pat in patterns:
@@ -427,11 +405,8 @@ def _wrap_rtl(text, font, max_w, draw):
 
 
 async def generate_voice(text, voice_id, out_path, rate="-9%", pitch="-5Hz"):
-    communicate = edge_tts.Communicate(text, voice_id, rate=rate, pitch=pitch)
-    await communicate.save(out_path)
+    await edge_tts.Communicate(text, voice_id, rate=rate, pitch=pitch).save(out_path)
 
-
-# ================= بخش A: پیج‌های داستانی ۶ سکانسی (Replicate Serverless GPU) =================
 
 def create_story_subtitle_overlay(text, width=720, height=1280):
     ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
@@ -449,191 +424,151 @@ def create_story_subtitle_overlay(text, width=720, height=1280):
     return np.array(ov)
 
 
-def _build_replicate_input(model_slug, prompt):
-    """تنظیم خودکار پارامترهای ورودی متناسب با مدل انتخاب‌شده در Replicate"""
-    slug = model_slug.lower()
-    if "wan-2.2" in slug:
-        return {
-            "prompt": prompt,
-            "aspect_ratio": "9:16",
-            "resolution": "480p",
-            "num_frames": 81,
-            "frames_per_second": 16,
-            "go_fast": True,
-            "interpolate_output": True,
-        }
-    if "ltx-2" in slug:
-        return {
-            "prompt": prompt,
-            "aspect_ratio": "9:16",
-            "resolution": "720p",
-            "duration": 4,
-            "fps": 24,
-            "generate_audio": False,
-        }
-    return {
-        "prompt": prompt,
-        "aspect_ratio": "9:16",
-        "length": 97,
-        "target_size": 640,
-    }
+def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
+    """موتور جایگزین ۱۰۰٪ رایگان: ساخت تصویر سینمایی با Cloudflare AI و اعمال حرکت نرم دوربین"""
+    headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
+    r = requests.post(WORKER_IMAGE_URL, headers=headers, json={"prompt": prompt}, timeout=90)
+    r.raise_for_status()
+    im = ImageOps.fit(Image.open(io.BytesIO(r.content)).convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
+    img_path = out_mp4.replace(".mp4", ".jpg")
+    im.save(img_path, "JPEG", quality=95)
+    clip = ImageClip(img_path).set_duration(duration).resize(lambda t: 1.0 + 0.06 * (t / max(1.0, duration))).set_position("center")
+    CompositeVideoClip([clip], size=(720, 1280)).write_videofile(out_mp4, fps=24, codec="libx264", audio=False, logger=None)
 
 
-def render_scene_via_serverless_api(prompt, out_path, tracker, scene_idx, total_scenes):
-    """ارسال درخواست Text-to-Video به Replicate با پشتیبانی خودکار از مدل‌های رسمی و غیررسمی"""
-    if not REPLICATE_API_TOKEN:
-        raise RuntimeError("کلید REPLICATE_API_TOKEN در GitHub Secrets تنظیم نشده است.")
+# ================= بخش A: پیج داستانی ۶ سکانسی (Google Flow + قابلیت ادامه + پشتیبان Cloudflare) =================
 
-    headers = {
-        "Authorization": f"Bearer {REPLICATE_API_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    input_data = _build_replicate_input(VIDEO_MODEL_SLUG, prompt)
-
-    # تلاش اول: فراخوانی مستقیم مدل‌های رسمی
-    api_url = f"[https://api.replicate.com/v1/models/](https://api.replicate.com/v1/models/){VIDEO_MODEL_SLUG}/predictions"
-    create_res = requests.post(api_url, headers=headers, json={"input": input_data}, timeout=30)
-
-    # اگر مدل غیررسمی بود (404)، شناسه آخرین نسخه (version) را خودکار پیدا کن
-    if create_res.status_code == 404:
-        meta_res = requests.get(f"[https://api.replicate.com/v1/models/](https://api.replicate.com/v1/models/){VIDEO_MODEL_SLUG}", headers=headers, timeout=25)
-        if meta_res.status_code == 200:
-            latest_ver = (meta_res.json().get("latest_version") or {}).get("id")
-            if latest_ver:
-                create_res = requests.post(
-                    "[https://api.replicate.com/v1/predictions](https://api.replicate.com/v1/predictions)",
-                    headers=headers,
-                    json={"version": latest_ver, "input": input_data},
-                    timeout=30,
-                )
-
-    if create_res.status_code == 402:
-        raise RuntimeError("موجودی حساب Replicate کافی نیست یا کارت بانکی/اعتبار در Replicate فعال نشده است (خطای 402).")
-    if create_res.status_code >= 400:
-        raise RuntimeError(f"خطای API ویدیوساز ({create_res.status_code}): {create_res.text[:250]}")
-
-    pred = create_res.json()
-    poll_url = (pred.get("urls") or {}).get("get")
-    if not poll_url:
-        raise RuntimeError("آدرس پیگیری رندر از سرور Replicate دریافت نشد.")
-
-    base_pct = 32 + int((scene_idx / total_scenes) * 48)
-    span_pct = 48 / total_scenes
-
-    for tick in range(120):
-        tracker.check_cancelled()
-        time.sleep(3)
-        st_res = requests.get(poll_url, headers=headers, timeout=25).json()
-        status = st_res.get("status")
-        cur_pct = min(80, int(base_pct + min(0.92, tick / 18) * span_pct))
-        tracker.update(
-            percent=cur_pct,
-            stage=f"رندر ابری سکانس {scene_idx + 1} از {total_scenes} ({status})...",
-        )
-
-        if status == "succeeded":
-            output = st_res.get("output")
-            if isinstance(output, list):
-                video_url = output[0] if output else None
-            elif isinstance(output, dict):
-                video_url = output.get("video") or output.get("url")
-            else:
-                video_url = output
-
-            if not video_url:
-                raise RuntimeError("خروجی ویدیو خالی بود.")
-
-            vid_bytes = requests.get(video_url, timeout=120).content
-            with open(out_path, "wb") as f:
-                f.write(vid_bytes)
-            return
-
-        if status in ("failed", "canceled"):
-            raise RuntimeError(f"رندر سکانس {scene_idx + 1} ناموفق بود: {st_res.get('error')}")
-
-    raise TimeoutError(f"زمان انتظار برای رندر سکانس {scene_idx + 1} به پایان رسید.")
-
-
-def run_story_page(page, tracker):
-    custom_topic = (page.get("custom_topic") or "").strip()
-    if custom_topic == "__CANCEL__":
-        supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
-        raise InterruptedError("عملیات توسط مدیر لغو شد.")
-    if custom_topic:
-        supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
-
-    past_res = supabase.table("story_jobs").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(12).execute()
-    past_topics = "، ".join([r["topic"] for r in (past_res.data or []) if r.get("topic")]) or "ندارد"
-
-    topic_rule = (
-        f"موضوع دقیق داستان: «{custom_topic}»"
-        if custom_topic
-        else f"یک ایده داستان کوتاه، رازآلود و بسیار جذاب بنویس که در این لیست نباشد: {past_topics}"
-    )
-
-    prompt = f"""
-    تو کارگردان فیلم‌های کوتاه سینمایی اینستاگرام برای پیج «{page['handle']}» هستی.
-    {topic_rule}
-
-    قوانین خروجی:
-    1. یک "visual_anchor" به انگلیسی بنویس که ظاهر دقیق شخصیت اصلی و سبک فیلم‌برداری ({STYLE_PROMPTS.get(page.get('visual_style'), STYLE_PROMPTS['noir_thriller'])}) را قفل کند.
-    2. دقیقاً ۶ سکانس بساز. در "video_prompt" حرکت دوربین و صحنه را به انگلیسی بنویس (بدون متن).
-    3. در "narration_vocalized" متن گویندگی هر سکانس را به فارسی (۱۰ تا ۱۴ کلمه) با **اعراب‌گذاری کامل فارسی** (کسره اضافه ـِ، فتحه ـَ، ضمه ـُ، تشدید ـّ) بنویس و در "subtitle" همان جمله را بدون اعراب سنگین بنویس.
-
-    فرمت دقیق JSON:
-    {{
-      "topic": "عنوان جذاب داستان",
-      "visual_anchor": "English character and camera lock description",
-      "caption": "کپشن آماده اینستاگرام با سوال درگیرکننده",
-      "scenes": [
-        {{
-          "scene_number": 1,
-          "video_prompt": "Cinematic camera movement and action in English",
-          "narration_vocalized": "متنِ با اعراب‌گذاریِ کامل",
-          "subtitle": "متن خوانا برای زیرنویس"
-        }}
-      ]
-    }}
-    """
-    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=12, json_mode=True)
-    scenes = data["scenes"][:6]
-    total_scenes = len(scenes)
-    anchor = data.get("visual_anchor", "")
+def run_story_page(page, tracker, existing_job=None, engine="flow"):
     voice_id = page.get("voice_id", "fa-IR-FaridNeural")
 
-    tracker.update(percent=28, topic=data["topic"], stage="شروع تولید نریشن و رندر ابری ۶ سکانس...")
+    if existing_job:
+        job_id = existing_job["id"]
+        topic = existing_job["topic"]
+        anchor = existing_job.get("visual_anchor", "")
+        scenes = existing_job["scenes"][:6]
+        full_caption = existing_job.get("caption", "")
+        completed_urls = list(existing_job.get("completed_scene_urls") or [])
+        tracker.job_id = job_id
+        tracker.update(percent=28, topic=topic, stage=f"ادامه ساخت داستان از سکانس {len(completed_urls) + 1}...")
+    else:
+        custom_topic = (page.get("custom_topic") or "").strip()
+        if custom_topic == "__CANCEL__":
+            supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
+            raise InterruptedError("عملیات توسط مدیر لغو شد.")
+        if custom_topic:
+            supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
 
-    job_row = supabase.table("story_jobs").insert({
-        "page_id": page["id"],
-        "topic": data["topic"],
-        "visual_anchor": anchor,
-        "scenes": scenes,
-        "caption": f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip(),
-        "status": "processing_api",
-    }).execute()
-    job_id = job_row.data[0]["id"]
+        past_res = supabase.table("story_jobs").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(12).execute()
+        past_topics = "، ".join([r["topic"] for r in (past_res.data or []) if r.get("topic")]) or "ندارد"
+        topic_rule = (
+            f"موضوع دقیق داستان: «{custom_topic}»"
+            if custom_topic
+            else f"یک ایده داستان کوتاه، رازآلود و بسیار جذاب بنویس که در این لیست نباشد: {past_topics}"
+        )
+
+        prompt = f"""
+        تو کارگردان فیلم‌های کوتاه سینمایی اینستاگرام برای پیج «{page['handle']}» هستی.
+        {topic_rule}
+        قوانین خروجی:
+        1. یک "visual_anchor" به انگلیسی بنویس که ظاهر دقیق شخصیت اصلی و سبک فیلم‌برداری ({STYLE_PROMPTS.get(page.get('visual_style'), STYLE_PROMPTS['noir_thriller'])}) را قفل کند.
+        2. دقیقاً ۶ سکانس بساز. در "video_prompt" حرکت دوربین و صحنه را به انگلیسی بنویس (بدون متن).
+        3. در "narration_vocalized" متن گویندگی هر سکانس را به فارسی (۱۰ تا ۱۴ کلمه) با **اعراب‌گذاری کامل فارسی** بنویس و در "subtitle" همان جمله را بدون اعراب سنگین بنویس.
+
+        فرمت دقیق JSON:
+        {{
+          "topic": "عنوان جذاب داستان",
+          "visual_anchor": "English character and camera lock description",
+          "caption": "کپشن آماده اینستاگرام با سوال درگیرکننده",
+          "scenes": [
+            {{
+              "scene_number": 1,
+              "video_prompt": "Cinematic camera movement and action in English",
+              "narration_vocalized": "متنِ با اعراب‌گذاریِ کامل",
+              "subtitle": "متن خوانا برای زیرنویس"
+            }}
+          ]
+        }}
+        """
+        data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=12, json_mode=True)
+        topic = data["topic"]
+        anchor = data.get("visual_anchor", "")
+        scenes = data["scenes"][:6]
+        full_caption = f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip()
+        completed_urls = []
+
+        inserted = supabase.table("story_jobs").insert({
+            "page_id": page["id"],
+            "topic": topic,
+            "visual_anchor": anchor,
+            "scenes": scenes,
+            "caption": full_caption,
+            "status": "processing_flow",
+            "engine_mode": engine,
+            "completed_scene_urls": [],
+        }).execute()
+        job_id = inserted.data[0]["id"]
+        tracker.job_id = job_id
+        tracker.update(percent=28, topic=topic, stage="سناریو آماده شد؛ شروع ساخت سکانس‌ها...")
+
+    supabase.table("story_jobs").update({"status": "processing_flow", "engine_mode": engine}).eq("id", job_id).execute()
 
     try:
+        # دانلود سکانس‌هایی که قبلاً ساخته و ذخیره شده‌اند
+        local_raw_files = {}
+        for idx, url in enumerate(completed_urls):
+            raw_path = f"story_raw_{idx}.mp4"
+            with open(raw_path, "wb") as f:
+                f.write(requests.get(url, timeout=90).content)
+            local_raw_files[idx] = raw_path
+
+        start_idx = len(completed_urls)
+
+        def save_finished_scene(idx, local_mp4):
+            storage_key = f"story_clips/{job_id}_sc_{idx}_{int(time.time())}.mp4"
+            with open(local_mp4, "rb") as f:
+                supabase.storage.from_("videos").upload(storage_key, f, {"content-type": "video/mp4"})
+            pub_u = supabase.storage.from_("videos").get_public_url(storage_key)
+            completed_urls.append(pub_u)
+            local_raw_files[idx] = local_mp4
+            supabase.table("story_jobs").update({"completed_scene_urls": completed_urls}).eq("id", job_id).execute()
+
+        if start_idx < len(scenes):
+            if engine == "cloudflare":
+                for idx in range(start_idx, len(scenes)):
+                    tracker.check_cancelled()
+                    pct = 32 + int((idx / len(scenes)) * 48)
+                    tracker.update(percent=pct, stage=f"ساخت سکانس {idx + 1} از {len(scenes)} (موتور جایگزین Cloudflare AI)...")
+                    raw_mp4 = f"story_raw_{idx}.mp4"
+                    full_p = f"{anchor}. {scenes[idx]['video_prompt']}" if anchor else scenes[idx]["video_prompt"]
+                    _render_scene_cloudflare_fallback(full_p, raw_mp4, duration=4.5)
+                    save_finished_scene(idx, raw_mp4)
+            else:
+                render_scenes_with_flow(
+                    supabase=supabase,
+                    scenes=scenes,
+                    anchor=anchor,
+                    start_index=start_idx,
+                    tracker=tracker,
+                    on_scene_ready=save_finished_scene,
+                )
+
+        # ترکیب نریشن اعراب‌گذاری‌شده، زیرنویس و ۶ سکانس
+        tracker.update(percent=82, stage="تولید نریشن فارسی و همگام‌سازی ۶ سکانس...")
         assembled_clips = []
         for idx, sc in enumerate(scenes):
             tracker.check_cancelled()
             v_file = f"story_v_{idx}.mp3"
-            raw_vid = f"story_raw_{idx}.mp4"
-
             asyncio.run(generate_voice(sc["narration_vocalized"], voice_id, v_file, rate="-8%", pitch="-5Hz"))
             v_aud = AudioFileClip(v_file)
             target_dur = max(3.0, v_aud.duration + 0.3)
 
-            full_prompt = f"{anchor}. {sc['video_prompt']}" if anchor else sc["video_prompt"]
-            render_scene_via_serverless_api(full_prompt, raw_vid, tracker, idx, total_scenes)
-
-            vc = VideoFileClip(raw_vid).resize((720, 1280))
+            vc = VideoFileClip(local_raw_files[idx]).resize((720, 1280))
             if vc.duration > 0:
                 vc = vc.fx(vfx.speedx, factor=vc.duration / target_dur).set_duration(target_dur)
             sub = ImageClip(create_story_subtitle_overlay(sc.get("subtitle", ""))).set_duration(target_dur)
             assembled_clips.append(CompositeVideoClip([vc, sub], size=(720, 1280)).set_audio(v_aud))
 
-        tracker.update(percent=84, stage="مونتاژ نهایی ۶ سکانس و میکس موسیقی پس‌زمینه...")
+        tracker.update(percent=87, stage="مونتاژ نهایی و میکس موسیقی پس‌زمینه...")
         final_timeline = concatenate_videoclips(assembled_clips, method="compose")
         amb_fn = (
             lambda t: np.column_stack([0.02 * np.sin(2 * np.pi * 65.4 * t)] * 2)
@@ -646,13 +581,12 @@ def run_story_page(page, tracker):
         out_file = f"story_{int(time.time())}.mp4"
         final_reel.write_videofile(out_file, fps=24, codec="libx264", audio_codec="aac", logger=None)
 
-        tracker.update(percent=91, stage="آپلود ویدیوی نهایی در فضای ابری Supabase...")
+        tracker.update(percent=92, stage="آپلود ویدیوی نهایی در فضای ابری Supabase...")
         with open(out_file, "rb") as f:
             supabase.storage.from_("videos").upload(f"stories/{out_file}", f, {"content-type": "video/mp4"})
         video_url = supabase.storage.from_("videos").get_public_url(f"stories/{out_file}")
 
         tracker.update(percent=96, stage="انتشار خودکار در اینستاگرام از طریق Make.com...")
-        full_caption = f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip()
         pub_url = (page.get("make_publish_url") or (DEFAULT_MAKE_PUBLISH_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
         pub_status = "⚠️ وب‌هوک Make ثبت نشده بود"
         if pub_url.startswith("http"):
@@ -664,7 +598,7 @@ def run_story_page(page, tracker):
         supabase.table("story_jobs").update({"video_url": video_url, "status": "completed"}).eq("id", job_id).execute()
         supabase.table("posts").insert({
             "page_id": page["id"],
-            "topic": data["topic"],
+            "topic": topic,
             "script": clean_script,
             "caption": full_caption,
             "video_url": video_url,
@@ -674,11 +608,14 @@ def run_story_page(page, tracker):
         summary = (
             f"✅ <b>ویدیوی داستانی ۶ سکانسی در {html.escape(page['handle'])} آماده شد!</b>\n"
             "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
-            f"📌 <b>عنوان:</b> {html.escape(data['topic'])}\n"
+            f"📌 <b>عنوان:</b> {html.escape(topic)}\n"
             f"📡 <b>وضعیت انتشار:</b> {pub_status}"
         )
         tracker.complete(summary, video_url=video_url, video_file_path=out_file)
 
+    except FlowAuthRequiredError as auth_err:
+        supabase.table("story_jobs").update({"status": "waiting_auth"}).eq("id", job_id).execute()
+        tracker.request_auth(job_id, str(auth_err), screenshot_path=auth_err.screenshot_path)
     except InterruptedError:
         supabase.table("story_jobs").update({"status": "cancelled"}).eq("id", job_id).execute()
         raise
@@ -687,13 +624,12 @@ def run_story_page(page, tracker):
         raise
 
 
-# ================= بخش B: پیج‌های قرآنی (تمام‌خودکار) =================
+# ================= بخش B: پیج‌های قرآنی =================
 
 def create_quran_overlay(surah_label, arabic_text, persian_trans, handle, show_arabic=True):
     W, H = 720, 1280
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-
     fa_sm = _find_font(["/usr/share/fonts/**/*Vazirmatn*.ttf"], 22)
     fa_md = _find_font(["/usr/share/fonts/**/*Vazirmatn*.ttf"], 27)
     ar_lg = _find_font(["/usr/share/fonts/**/*Amiri*.ttf", "/usr/share/fonts/**/*Vazirmatn*.ttf"], 36)
@@ -707,7 +643,6 @@ def create_quran_overlay(surah_label, arabic_text, persian_trans, handle, show_a
     card_w = W - 88
     ar_lines = _wrap_rtl(arabic_text, ar_lg, card_w - 56, draw) if show_arabic else []
     fa_lines = _wrap_rtl(persian_trans, fa_md, card_w - 56, draw)
-
     total_h = 64 + len(ar_lines) * 56 + (26 if ar_lines else 0) + len(fa_lines) * 44
     card_y = min(740 if show_arabic else 860, H - 120 - total_h)
 
@@ -722,7 +657,6 @@ def create_quran_overlay(surah_label, arabic_text, persian_trans, handle, show_a
     for line in fa_lines:
         draw.text((W // 2, cy + 22), _shape_rtl(line), font=fa_md, fill=(255, 255, 255, 255), anchor="mm")
         cy += 44
-
     draw.text((W // 2, H - 65), handle, font=fa_sm, fill=(212, 175, 55, 215), anchor="mm")
     return np.array(overlay)
 
@@ -731,7 +665,6 @@ def run_quran_page(page, tracker):
     scene_count = int(page.get("scene_count", 4))
     style_desc = STYLE_PROMPTS.get(page.get("visual_style", "cinematic_gold"), STYLE_PROMPTS["cinematic_gold"])
     custom_topic = (page.get("custom_topic") or "").strip()
-
     if custom_topic == "__CANCEL__":
         supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
         raise InterruptedError("عملیات توسط مدیر لغو شد.")
@@ -740,33 +673,17 @@ def run_quran_page(page, tracker):
 
     past_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(15).execute()
     past_topics = "، ".join([r["topic"] for r in (past_res.data or []) if r.get("topic")]) or "ندارد"
-
-    topic_rule = (
-        f"موضوع درخواستی مدیر پیج: «{custom_topic}»"
-        if custom_topic
-        else f"یک موضوع جدید و عمیق از قرآن انتخاب کن که در این لیست نباشد: {past_topics}"
-    )
+    topic_rule = f"موضوع درخواستی مدیر پیج: «{custom_topic}»" if custom_topic else f"یک موضوع جدید از قرآن انتخاب کن که در این لیست نباشد: {past_topics}"
 
     prompt = f"""
     تو مدیر محتوای پیج «{page['handle']}» هستی. {topic_rule}
-    قوانین:
-    1. یک آیه واحد (حداکثر ۲۰ کلمه عربی) انتخاب کن و شماره سوره (surah_number) و آیه (ayah_number) را دقیق بده.
-    2. در "narration_vocalized" متن نریشن فارسی (۴۰ تا ۵۵ کلمه) را با **اعراب‌گذاری کامل فارسی** (کسره اضافه ـِ، فتحه ـَ، ضمه ـُ، تشدید ـّ) و مکث‌های طبیعی بنویس.
-    3. در "narration_clean" همان متن را بدون اعراب بنویس.
-    4. دقیقاً {scene_count} پرامپت انگلیسی بدون چهره پیامبران با این سبک بساز: {style_desc}
-
+    قوانین: یک آیه واحد (حداکثر ۲۰ کلمه عربی)، نریشن فارسی با اعراب‌گذاری کامل در narration_vocalized و ساده در narration_clean، و {scene_count} پرامپت انگلیسی با سبک {style_desc}.
     خروجی دقیق JSON:
     {{
-      "surah_number": 13,
-      "ayah_number": 28,
-      "surah_ayah_label": "سوره مبارکه رعد • آیه ۲۸",
-      "topic": "عنوان + نام سوره و آیه",
-      "arabic_text": "متن عربی آیه",
-      "persian_translation": "ترجمه روان فارسی آیه",
-      "narration_vocalized": "متنِ نریشن با اعراب‌گذاریِ کامل...",
-      "narration_clean": "متن نریشن ساده",
-      "caption": "کپشن کامل اینستاگرام",
-      "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
+      "surah_number": 13, "ayah_number": 28, "surah_ayah_label": "سوره مبارکه رعد • آیه ۲۸",
+      "topic": "عنوان + نام سوره و آیه", "arabic_text": "متن عربی آیه", "persian_translation": "ترجمه روان فارسی آیه",
+      "narration_vocalized": "متنِ با اعراب‌گذاریِ کامل...", "narration_clean": "متن ساده",
+      "caption": "کپشن کامل اینستاگرام", "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
     }}
     """
     data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=18, json_mode=True)
@@ -778,14 +695,13 @@ def run_quran_page(page, tracker):
         q_res = requests.get(f"[https://api.alquran.cloud/v1/ayah/](https://api.alquran.cloud/v1/ayah/){data['surah_number']}:{data['ayah_number']}/ar.alafasy", timeout=25).json()
         if q_res.get("code") == 200:
             data["arabic_text"] = q_res["data"].get("text", data["arabic_text"])
-            a_bin = requests.get(q_res["data"]["audio"], timeout=40).content
             with open("ayah.mp3", "wb") as f:
-                f.write(a_bin)
+                f.write(requests.get(q_res["data"]["audio"], timeout=40).content)
             ayah_path = "ayah.mp3"
-    except Exception as e:
-        print("Recitation skip:", e, flush=True)
+    except Exception:
+        pass
 
-    tracker.update(percent=40, stage="تولید صدای نریشن فارسی با اعراب‌گذاری...")
+    tracker.update(percent=40, stage="تولید صدای نریشن فارسی...")
     nar_tts = data.get("narration_vocalized") or data.get("narration_clean", "")
     nar_clean = data.get("narration_clean") or nar_tts
     asyncio.run(generate_voice(nar_tts, page.get("voice_id", "fa-IR-FaridNeural"), "voice.mp3", rate="-10%", pitch="-5Hz"))
@@ -794,24 +710,14 @@ def run_quran_page(page, tracker):
     headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
     for i, p in enumerate(data["image_prompts"]):
         tracker.update(percent=48 + int((i / scene_count) * 28), stage=f"تصویرسازی صحنه {i + 1} از {scene_count}...")
-        for attempt in range(3):
-            try:
-                r = requests.post(WORKER_IMAGE_URL, headers=headers, json={"prompt": p}, timeout=90)
-                r.raise_for_status()
-                im = ImageOps.fit(Image.open(io.BytesIO(r.content)).convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
-                path = f"scene_{i}.jpg"
-                im.save(path, "JPEG", quality=95)
-                img_paths.append(path)
-                tracker.update(retry_note="")
-                break
-            except Exception:
-                if attempt < 2:
-                    tracker.update(retry_note=f"خطا در تصویر {i + 1}، تلاش مجدد...")
-                    time.sleep(4)
-                else:
-                    raise
+        r = requests.post(WORKER_IMAGE_URL, headers=headers, json={"prompt": p}, timeout=90)
+        r.raise_for_status()
+        im = ImageOps.fit(Image.open(io.BytesIO(r.content)).convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
+        path = f"scene_{i}.jpg"
+        im.save(path, "JPEG", quality=95)
+        img_paths.append(path)
 
-    tracker.update(percent=78, stage="تدوین سینمایی، ترکیب تلاوت و درج متن آیه...")
+    tracker.update(percent=78, stage="تدوین نهایی ریلز قرآنی...")
     nar_audio = AudioFileClip("voice.mp3")
     segs, rec_dur = [], 0.0
     if ayah_path:
@@ -824,19 +730,12 @@ def run_quran_page(page, tracker):
     segs.append(nar_audio)
     voice_track = concatenate_audioclips(segs)
     total_dur = voice_track.duration
-
-    amb_fn = (
-        lambda t: np.column_stack([0.015 * np.sin(2 * np.pi * 110 * t)] * 2)
-        if isinstance(t, np.ndarray)
-        else [0.015 * np.sin(2 * np.pi * 110 * t)] * 2
-    )
+    amb_fn = lambda t: np.column_stack([0.015 * np.sin(2 * np.pi * 110 * t)] * 2) if isinstance(t, np.ndarray) else [0.015 * np.sin(2 * np.pi * 110 * t)] * 2
     ambient = AudioClip(amb_fn, duration=total_dur, fps=44100).audio_fadein(1.0).audio_fadeout(1.5)
     final_audio = CompositeAudioClip([voice_track, ambient])
 
     dur_per_img = total_dur / len(img_paths)
-    bg_clips = [ImageClip(p).set_duration(dur_per_img).resize(lambda t: 1 + 0.04 * t).set_position("center") for p in img_paths]
-    base_vid = concatenate_videoclips(bg_clips, method="compose")
-
+    base_vid = concatenate_videoclips([ImageClip(p).set_duration(dur_per_img).resize(lambda t: 1 + 0.04 * t).set_position("center") for p in img_paths], method="compose")
     layers = [base_vid]
     if rec_dur > 0:
         ov1 = create_quran_overlay(data["surah_ayah_label"], data["arabic_text"], data["persian_translation"], page["handle"], True)
@@ -855,7 +754,7 @@ def run_quran_page(page, tracker):
         supabase.storage.from_("videos").upload(out_file, f, {"content-type": "video/mp4"})
     video_url = supabase.storage.from_("videos").get_public_url(out_file)
 
-    tracker.update(percent=95, stage="انتشار در اینستاگرام از طریق Make.com...")
+    tracker.update(percent=95, stage="انتشار در اینستاگرام...")
     full_caption = f"{data['caption']}\n\n{page.get('extra_hashtags', '')}".strip()
     pub_url = (page.get("make_publish_url") or (DEFAULT_MAKE_PUBLISH_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
     if pub_url.startswith("http"):
@@ -863,12 +762,8 @@ def run_quran_page(page, tracker):
         r.raise_for_status()
 
     supabase.table("posts").insert({
-        "page_id": page["id"],
-        "topic": data["topic"],
-        "script": nar_clean,
-        "caption": full_caption,
-        "video_url": video_url,
-        "status": "published",
+        "page_id": page["id"], "topic": data["topic"], "script": nar_clean,
+        "caption": full_caption, "video_url": video_url, "status": "published",
     }).execute()
 
     summary = (
@@ -883,19 +778,39 @@ def run_quran_page(page, tracker):
 # ================= نقطه شروع اصلی =================
 
 def main():
+    # حالت ۱: ادامه یک داستان متوقف‌شده پس از کلیک روی دکمه تلگرام
+    if TARGET_JOB_ID:
+        j_res = supabase.table("story_jobs").select("*").eq("id", TARGET_JOB_ID).limit(1).execute()
+        if not j_res.data:
+            print("Target job not found:", TARGET_JOB_ID, flush=True)
+            return
+        job = j_res.data[0]
+        p_res = supabase.table("pages").select("*").eq("id", job["page_id"]).limit(1).execute()
+        if not p_res.data:
+            return
+        page = p_res.data[0]
+        recipients = get_page_recipients(page)
+        engine = STORY_ENGINE or job.get("engine_mode") or "flow"
+        tracker = LiveProgressTracker(page["id"], page["handle"], recipients, job_id=job["id"])
+        tracker.start(stage="بازیابی پروژه و ادامه ساخت...")
+        try:
+            run_story_page(page, tracker, existing_job=job, engine=engine)
+        except Exception as e:
+            tracker.fail(e)
+            if not isinstance(e, InterruptedError):
+                raise
+        return
+
+    # حالت ۲: اجرای عادی (دستی از تلگرام یا زمان‌بندی روزانه)
     event_name = os.environ.get("GITHUB_EVENT_NAME", "workflow_dispatch")
     if TARGET_PAGE_ID:
-        res = supabase.table("pages").select("*").eq("id", TARGET_PAGE_ID).execute()
-        pages_to_run = res.data or []
+        pages_to_run = supabase.table("pages").select("*").eq("id", TARGET_PAGE_ID).execute().data or []
     else:
-        res = supabase.table("pages").select("*").eq("auto_enabled", True).execute()
-        pages_to_run = res.data or []
+        pages_to_run = supabase.table("pages").select("*").eq("auto_enabled", True).execute().data or []
 
     for page in pages_to_run:
         if not is_page_owner_active(page):
-            print(f"Skipping {page['handle']}: owner subscription expired.", flush=True)
             continue
-
         recipients = get_page_recipients(page)
         if event_name == "schedule":
             run_daily_analytics_for_page(page, recipients)
@@ -904,7 +819,7 @@ def main():
         tracker.start()
         try:
             if page.get("page_type") == "story":
-                run_story_page(page, tracker)
+                run_story_page(page, tracker, existing_job=None, engine=STORY_ENGINE)
             else:
                 run_quran_page(page, tracker)
         except Exception as e:
