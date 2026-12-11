@@ -36,7 +36,7 @@ TARGET_PAGE_ID = os.environ.get("TARGET_PAGE_ID", "").strip()
 WORKER_IMAGE_URL = "https://ayenegar-panel.jacklony208080.workers.dev/api/image"
 
 supabase = create_client(SUPABASE_URL, SUPABASE_KEY)
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 
 STYLE_PROMPTS = {
     "cinematic_gold": "hyper-realistic, volumetric golden divine light, deep emerald and midnight blue atmosphere, 8k, no text",
