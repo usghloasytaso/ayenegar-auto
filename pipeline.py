@@ -25,7 +25,6 @@ from moviepy.editor import (
     concatenate_audioclips,
     vfx,
 )
-from flow_browser import render_scenes_with_flow, FlowAuthRequiredError
 
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.LANCZOS
@@ -122,8 +121,8 @@ class LiveProgressTracker:
             lines.append(f"\n🚨 <b>هشدار / تلاش مجدد:</b>\n<code>{html.escape(self.retry_note)}</code>")
         return "\n".join(lines)
 
-    def start(self, stage="اتصال و بررسی تنظیمات پیج..."):
-        self.percent = 5
+    def start(self, stage="اتصال و بررسی تنظیمات پیج...", percent=5):
+        self.percent = percent
         self.stage = stage
         text = self._build_text()
         self.last_text = text
@@ -173,45 +172,29 @@ class LiveProgressTracker:
             except Exception:
                 pass
 
-    def request_auth(self, job_id, reason, screenshot_path=""):
-        caption = (
-            f"🔐 <b>نیاز به تایید نشست Google Flow</b>\n\n"
-            f"📌 <b>داستان ذخیره‌شده:</b> {html.escape(self.topic)}\n"
-            f"⚠️ <b>علت توقف:</b> {html.escape(reason)}\n\n"
-            "۱) فایل <code>flow_connect.bat</code> را روی کامپیوتر اجرا کنید و لاگین شوید، سپس دکمه «ادامه ساخت» را بزنید.\n"
-            "۲) یا اگر می‌خواهید بدون معطلی همین الان با موتور جایگزین ساخته شود، دکمه دوم را بزنید:"
+    def handoff_to_local_flow(self, job_id):
+        text = (
+            f"📝 <b>سناریوی ۶ سکانسی «{html.escape(self.topic)}» آماده شد!</b>\n"
+            f"🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ <b>30%</b>\n\n"
+            "🖥 سفارش به صف <b>ایجنت محلی Google Flow</b> روی سیستم شما ارسال شد.\n"
+            "اگر فایل <code>start_flow_agent.bat</code> باز است، تا چند ثانیه دیگر رندر خودکار شروع می‌شود."
         )
         kb = {
             "inline_keyboard": [
-                [{"text": "▶️ ادامه ساخت همین داستان (Flow)", "callback_data": f"act:resume_flow:{job_id}"}],
-                [{"text": "⚡ ادامه با موتور جایگزین (Cloudflare AI)", "callback_data": f"act:fallback_cf:{job_id}"}],
-                [{"text": "🛑 لغو این سفارش", "callback_data": f"act:cancel_job:{job_id}"}],
+                [{"text": "⚡ لغو و ساخت با Cloudflare AI", "callback_data": f"act:fallback_cf:{job_id}"}],
+                [{"text": "🛑 لغو عملیات", "callback_data": f"act:cancel_job:{job_id}"}],
             ]
         }
-
         for cid in self.chat_ids:
             try:
-                if screenshot_path and os.path.exists(screenshot_path):
-                    with open(screenshot_path, "rb") as img:
-                        requests.post(
-                            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendPhoto",
-                            data={
-                                "chat_id": cid,
-                                "caption": caption[:1000],
-                                "parse_mode": "HTML",
-                                "reply_markup": json.dumps(kb),
-                            },
-                            files={"photo": img},
-                            timeout=30,
-                        )
-                else:
+                if cid in self.message_ids:
                     requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
-                        json={"chat_id": cid, "text": caption, "parse_mode": "HTML", "reply_markup": kb},
+                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+                        json={"chat_id": cid, "message_id": self.message_ids[cid], "text": text, "parse_mode": "HTML", "reply_markup": kb},
                         timeout=15,
                     )
-            except Exception as e:
-                print(f"Telegram auth prompt error ({cid}):", e, flush=True)
+            except Exception:
+                pass
 
     def complete(self, summary_html, video_url=None, video_file_path=None):
         handle_clean = self.page_handle.replace("@", "")
@@ -408,6 +391,18 @@ async def generate_voice(text, voice_id, out_path, rate="-9%", pitch="-5Hz"):
     await edge_tts.Communicate(text, voice_id, rate=rate, pitch=pitch).save(out_path)
 
 
+def fit_clip_9_16(clip, target_w=720, target_h=1280):
+    """تغییر اندازه و کراپ هوشمند به فرمت عمودی 9:16 بدون کشیدگی تصویر"""
+    scale = max(target_w / clip.w, target_h / clip.h)
+    resized = clip.resize(scale)
+    return resized.crop(
+        x_center=resized.w / 2,
+        y_center=resized.h / 2,
+        width=target_w,
+        height=target_h,
+    )
+
+
 def create_story_subtitle_overlay(text, width=720, height=1280):
     ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ov)
@@ -425,7 +420,6 @@ def create_story_subtitle_overlay(text, width=720, height=1280):
 
 
 def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
-    """موتور جایگزین ۱۰۰٪ رایگان: ساخت تصویر سینمایی با Cloudflare AI و اعمال حرکت نرم دوربین"""
     headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
     r = requests.post(WORKER_IMAGE_URL, headers=headers, json={"prompt": prompt}, timeout=90)
     r.raise_for_status()
@@ -436,7 +430,7 @@ def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
     CompositeVideoClip([clip], size=(720, 1280)).write_videofile(out_mp4, fps=24, codec="libx264", audio=False, logger=None)
 
 
-# ================= بخش A: پیج داستانی ۶ سکانسی (Google Flow + قابلیت ادامه + پشتیبان Cloudflare) =================
+# ================= بخش A: پیج داستانی ۶ سکانسی =================
 
 def run_story_page(page, tracker, existing_job=None, engine="flow"):
     voice_id = page.get("voice_id", "fa-IR-FaridNeural")
@@ -449,7 +443,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         full_caption = existing_job.get("caption", "")
         completed_urls = list(existing_job.get("completed_scene_urls") or [])
         tracker.job_id = job_id
-        tracker.update(percent=28, topic=topic, stage=f"ادامه ساخت داستان از سکانس {len(completed_urls) + 1}...")
+        tracker.topic = topic
     else:
         custom_topic = (page.get("custom_topic") or "").strip()
         if custom_topic == "__CANCEL__":
@@ -496,64 +490,53 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         full_caption = f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip()
         completed_urls = []
 
+        initial_status = "waiting_local_flow" if engine == "flow" else "processing_cf"
         inserted = supabase.table("story_jobs").insert({
             "page_id": page["id"],
             "topic": topic,
             "visual_anchor": anchor,
             "scenes": scenes,
             "caption": full_caption,
-            "status": "processing_flow",
+            "status": initial_status,
             "engine_mode": engine,
             "completed_scene_urls": [],
         }).execute()
         job_id = inserted.data[0]["id"]
         tracker.job_id = job_id
-        tracker.update(percent=28, topic=topic, stage="سناریو آماده شد؛ شروع ساخت سکانس‌ها...")
+        tracker.topic = topic
 
-    supabase.table("story_jobs").update({"status": "processing_flow", "engine_mode": engine}).eq("id", job_id).execute()
+    # اگر حالت Flow است و هنوز ۶ سکانس کامل نشده، کار را به ایجنت محلی می‌سپاریم و گیت‌هاب آزاد می‌شود
+    if engine == "flow" and len(completed_urls) < len(scenes):
+        supabase.table("story_jobs").update({"status": "waiting_local_flow", "engine_mode": "flow"}).eq("id", job_id).execute()
+        tracker.handoff_to_local_flow(job_id)
+        return
 
     try:
-        # دانلود سکانس‌هایی که قبلاً ساخته و ذخیره شده‌اند
         local_raw_files = {}
-        for idx, url in enumerate(completed_urls):
-            raw_path = f"story_raw_{idx}.mp4"
-            with open(raw_path, "wb") as f:
-                f.write(requests.get(url, timeout=90).content)
-            local_raw_files[idx] = raw_path
+        if completed_urls:
+            tracker.update(percent=82, stage="دریافت سکانس‌های آماده‌شده از فضای ابری...")
+            for idx, url in enumerate(completed_urls):
+                raw_path = f"story_raw_{idx}.mp4"
+                with open(raw_path, "wb") as f:
+                    f.write(requests.get(url, timeout=120).content)
+                local_raw_files[idx] = raw_path
 
+        # تکمیل سکانس‌های باقی‌مانده در حالت موتور جایگزین Cloudflare AI
         start_idx = len(completed_urls)
+        if engine == "cloudflare" and start_idx < len(scenes):
+            for idx in range(start_idx, len(scenes)):
+                tracker.check_cancelled()
+                pct = 32 + int((idx / len(scenes)) * 48)
+                tracker.update(percent=pct, stage=f"ساخت سکانس {idx + 1} از {len(scenes)} (Cloudflare AI)...")
+                raw_mp4 = f"story_raw_{idx}.mp4"
+                full_p = f"{anchor}. {scenes[idx]['video_prompt']}" if anchor else scenes[idx]["video_prompt"]
+                _render_scene_cloudflare_fallback(full_p, raw_mp4, duration=4.5)
+                local_raw_files[idx] = raw_mp4
 
-        def save_finished_scene(idx, local_mp4):
-            storage_key = f"story_clips/{job_id}_sc_{idx}_{int(time.time())}.mp4"
-            with open(local_mp4, "rb") as f:
-                supabase.storage.from_("videos").upload(storage_key, f, {"content-type": "video/mp4"})
-            pub_u = supabase.storage.from_("videos").get_public_url(storage_key)
-            completed_urls.append(pub_u)
-            local_raw_files[idx] = local_mp4
-            supabase.table("story_jobs").update({"completed_scene_urls": completed_urls}).eq("id", job_id).execute()
+        if len(local_raw_files) < len(scenes):
+            raise RuntimeError("تعداد سکانس‌های دریافت‌شده کمتر از تعداد سکانس‌های سناریو است.")
 
-        if start_idx < len(scenes):
-            if engine == "cloudflare":
-                for idx in range(start_idx, len(scenes)):
-                    tracker.check_cancelled()
-                    pct = 32 + int((idx / len(scenes)) * 48)
-                    tracker.update(percent=pct, stage=f"ساخت سکانس {idx + 1} از {len(scenes)} (موتور جایگزین Cloudflare AI)...")
-                    raw_mp4 = f"story_raw_{idx}.mp4"
-                    full_p = f"{anchor}. {scenes[idx]['video_prompt']}" if anchor else scenes[idx]["video_prompt"]
-                    _render_scene_cloudflare_fallback(full_p, raw_mp4, duration=4.5)
-                    save_finished_scene(idx, raw_mp4)
-            else:
-                render_scenes_with_flow(
-                    supabase=supabase,
-                    scenes=scenes,
-                    anchor=anchor,
-                    start_index=start_idx,
-                    tracker=tracker,
-                    on_scene_ready=save_finished_scene,
-                )
-
-        # ترکیب نریشن اعراب‌گذاری‌شده، زیرنویس و ۶ سکانس
-        tracker.update(percent=82, stage="تولید نریشن فارسی و همگام‌سازی ۶ سکانس...")
+        tracker.update(percent=85, stage="تولید نریشن فارسی و همگام‌سازی ۶ سکانس...")
         assembled_clips = []
         for idx, sc in enumerate(scenes):
             tracker.check_cancelled()
@@ -562,13 +545,13 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             v_aud = AudioFileClip(v_file)
             target_dur = max(3.0, v_aud.duration + 0.3)
 
-            vc = VideoFileClip(local_raw_files[idx]).resize((720, 1280))
+            vc = fit_clip_9_16(VideoFileClip(local_raw_files[idx]), 720, 1280)
             if vc.duration > 0:
                 vc = vc.fx(vfx.speedx, factor=vc.duration / target_dur).set_duration(target_dur)
             sub = ImageClip(create_story_subtitle_overlay(sc.get("subtitle", ""))).set_duration(target_dur)
             assembled_clips.append(CompositeVideoClip([vc, sub], size=(720, 1280)).set_audio(v_aud))
 
-        tracker.update(percent=87, stage="مونتاژ نهایی و میکس موسیقی پس‌زمینه...")
+        tracker.update(percent=89, stage="مونتاژ نهایی و میکس موسیقی پس‌زمینه...")
         final_timeline = concatenate_videoclips(assembled_clips, method="compose")
         amb_fn = (
             lambda t: np.column_stack([0.02 * np.sin(2 * np.pi * 65.4 * t)] * 2)
@@ -581,7 +564,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         out_file = f"story_{int(time.time())}.mp4"
         final_reel.write_videofile(out_file, fps=24, codec="libx264", audio_codec="aac", logger=None)
 
-        tracker.update(percent=92, stage="آپلود ویدیوی نهایی در فضای ابری Supabase...")
+        tracker.update(percent=93, stage="آپلود ویدیوی نهایی در فضای ابری Supabase...")
         with open(out_file, "rb") as f:
             supabase.storage.from_("videos").upload(f"stories/{out_file}", f, {"content-type": "video/mp4"})
         video_url = supabase.storage.from_("videos").get_public_url(f"stories/{out_file}")
@@ -613,9 +596,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         )
         tracker.complete(summary, video_url=video_url, video_file_path=out_file)
 
-    except FlowAuthRequiredError as auth_err:
-        supabase.table("story_jobs").update({"status": "waiting_auth"}).eq("id", job_id).execute()
-        tracker.request_auth(job_id, str(auth_err), screenshot_path=auth_err.screenshot_path)
     except InterruptedError:
         supabase.table("story_jobs").update({"status": "cancelled"}).eq("id", job_id).execute()
         raise
@@ -775,10 +755,8 @@ def run_quran_page(page, tracker):
     tracker.complete(summary, video_url=video_url)
 
 
-# ================= نقطه شروع اصلی =================
-
 def main():
-    # حالت ۱: ادامه یک داستان متوقف‌شده پس از کلیک روی دکمه تلگرام
+    # حالت ۱: تدوین نهایی پس از اتمام رندر محلی (assemble) یا موتور جایگزین (cloudflare)
     if TARGET_JOB_ID:
         j_res = supabase.table("story_jobs").select("*").eq("id", TARGET_JOB_ID).limit(1).execute()
         if not j_res.data:
@@ -790,9 +768,10 @@ def main():
             return
         page = p_res.data[0]
         recipients = get_page_recipients(page)
-        engine = STORY_ENGINE or job.get("engine_mode") or "flow"
+        engine = STORY_ENGINE or job.get("engine_mode") or "assemble"
         tracker = LiveProgressTracker(page["id"], page["handle"], recipients, job_id=job["id"])
-        tracker.start(stage="بازیابی پروژه و ادامه ساخت...")
+        tracker.topic = job.get("topic", "")
+        tracker.start(stage="دریافت سکانس‌ها و شروع تدوین نهایی...", percent=82 if engine == "assemble" else 30)
         try:
             run_story_page(page, tracker, existing_job=job, engine=engine)
         except Exception as e:
