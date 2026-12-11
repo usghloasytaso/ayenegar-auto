@@ -46,4 +46,4 @@ jobs:
           COLAB_COOKIES_JSON: ${{ secrets.COLAB_COOKIES_JSON }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: python colab_runner.py
+        run: python -u colab_runner.py
