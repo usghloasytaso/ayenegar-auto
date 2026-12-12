@@ -379,6 +379,13 @@ def run_daily_analytics_for_page(page, recipients):
 
 # ================= موتور تایپوگرافی دقیق فارسی و عربی =================
 
+def _parse_int_safe(val, default=1):
+    s = str(val or "").strip()
+    s = s.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789"))
+    m = re.search(r"\d+", s)
+    return int(m.group(0)) if m else default
+
+
 def _find_font(patterns, size):
     for pat in patterns:
         matches = sorted(glob.glob(pat, recursive=True))
@@ -413,7 +420,6 @@ def _get_ar_font(size):
 
 
 def _clean_persian_display(text):
-    """پاک‌سازی اعراب و یکسان‌سازی حروف فارسی برای جلوگیری از به‌هم‌ریختگی زیرنویس"""
     t = re.sub(r"[\u064B-\u065F\u0670\u06D6-\u06ED]", "", str(text or ""))
     t = t.replace("ي", "ی").replace("ك", "ک").replace("ة", "ه")
     return re.sub(r"\s+", " ", t).strip()
@@ -463,23 +469,28 @@ def _wrap_rtl(text, font, max_w, draw, is_arabic=False):
     return lines
 
 
-def _split_subtitle_beats(text):
-    """تقسیم زیرنویس به ۱ یا ۲ ضرب کوتاه و خوش‌خوان برای نمایش پویا"""
+def _split_subtitle_beats(text, max_words=8):
+    """تقسیم هوشمند متن فارسی به ضرب‌های کوتاه ۶ تا ۹ کلمه‌ای با احترام به علائم نگارشی"""
     clean = _clean_persian_display(text)
+    if not clean:
+        return []
     words = clean.split()
-    if len(words) <= 7:
-        return [clean] if clean else []
+    if len(words) <= max_words:
+        return [clean]
 
-    # اگر ویرگول یا نقطه نزدیک وسط جمله باشد از همان‌جا جدا کن
-    mid = len(words) // 2
-    best_split = mid
-    for idx in range(max(2, mid - 2), min(len(words) - 2, mid + 3)):
-        if words[idx].endswith(("،", ".", "؛", "!", "؟", ":")):
-            best_split = idx + 1
-            break
-    p1 = " ".join(words[:best_split]).strip()
-    p2 = " ".join(words[best_split:]).strip()
-    return [p for p in (p1, p2) if p]
+    beats, cur = [], []
+    for w in words:
+        cur.append(w)
+        ends_clause = w.endswith((".", "!", "؟", "؛", ":", "،"))
+        if (ends_clause and len(cur) >= 4) or len(cur) >= max_words:
+            beats.append(" ".join(cur))
+            cur = []
+    if cur:
+        if beats and len(cur) <= 2:
+            beats[-1] = beats[-1] + " " + " ".join(cur)
+        else:
+            beats.append(" ".join(cur))
+    return beats
 
 
 # ================= موتور تولید صدای طبیعی (Gemini TTS + پشتیبان Edge-TTS) =================
@@ -488,6 +499,7 @@ def _polish_audio_ffmpeg(in_path, out_mp3):
     cmd = [
         "ffmpeg", "-y", "-i", in_path,
         "-af", "highpass=f=75,acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120,loudnorm=I=-16:TP=-1.5:LRA=11",
+        "-ar", "44100", "-ac", "2",
         "-c:a", "libmp3lame", "-b:a", "192k",
         out_mp3,
     ]
@@ -564,7 +576,6 @@ async def _generate_voice_edge(text, voice_id, out_path, rate="-3%", pitch="-2Hz
 
 
 def generate_voice_smart(text, voice_id, out_mp3, style="story", allow_gemini_tts=True):
-    """اولویت با Gemini 2.5 TTS طبیعی؛ در صورت خطای مدل/سهمیه، پشتیبان خودکار Edge-TTS پردازش‌شده"""
     if allow_gemini_tts:
         try:
             _generate_voice_gemini_tts(text, voice_id, out_mp3, style=style)
@@ -584,10 +595,102 @@ def generate_voice_smart(text, voice_id, out_mp3, style="story", allow_gemini_tt
     return "edge_tts"
 
 
+# ================= دانلود تلاوت قرآن با ۳ منبع مستقل =================
+
+def _download_and_validate_audio(url, raw_path, out_mp3):
+    r = requests.get(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; AyenegarBot/1.0)"},
+        timeout=35,
+    )
+    if not r.ok or len(r.content) < 3500:
+        raise RuntimeError(f"HTTP {r.status_code}, size={len(r.content)}")
+    ct = (r.headers.get("content-type") or "").lower()
+    if "text/html" in ct:
+        raise RuntimeError("Received HTML instead of audio")
+    with open(raw_path, "wb") as f:
+        f.write(r.content)
+    if not _polish_audio_ffmpeg(raw_path, out_mp3):
+        raise RuntimeError("ffmpeg decode failed")
+    return out_mp3
+
+
+def _fetch_verified_arabic_text(surah_num, ayah_num, fallback_arabic):
+    try:
+        r = requests.get(
+            f"[https://api.quran.com/api/v4/quran/verses/uthmani?verse_key=](https://api.quran.com/api/v4/quran/verses/uthmani?verse_key=){surah_num}:{ayah_num}",
+            timeout=15,
+        )
+        if r.ok:
+            verses = r.json().get("verses") or []
+            if verses and verses[0].get("text_uthmani"):
+                return verses[0]["text_uthmani"]
+    except Exception:
+        pass
+    try:
+        r = requests.get(f"[https://api.alquran.cloud/v1/ayah/](https://api.alquran.cloud/v1/ayah/){surah_num}:{ayah_num}", timeout=15)
+        if r.ok and r.json().get("code") == 200:
+            txt = r.json().get("data", {}).get("text")
+            if txt:
+                return txt
+    except Exception:
+        pass
+    return fallback_arabic
+
+
+def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_ayah"):
+    s_num = max(1, min(114, _parse_int_safe(surah_num, 13)))
+    a_num = max(1, _parse_int_safe(ayah_num, 1))
+    print(f"Fetching Quran recitation for {s_num}:{a_num}...", flush=True)
+
+    verified_ar = _fetch_verified_arabic_text(s_num, a_num, fallback_arabic)
+    raw_mp3 = f"{prefix}_raw.mp3"
+    out_mp3 = f"{prefix}.mp3"
+
+    # منبع ۱: سرور مستقیم EveryAyah (سریع‌ترین و پایدارترین روی GitHub Actions)
+    for reciter in ("Alafasy_128kbps", "Husary_128kbps", "Abdul_Basit_Murattal_192kbps"):
+        url = f"[https://everyayah.com/data/](https://everyayah.com/data/){reciter}/{s_num:03d}{a_num:03d}.mp3"
+        try:
+            _download_and_validate_audio(url, raw_mp3, out_mp3)
+            print(f"Recitation downloaded from EveryAyah ({reciter})", flush=True)
+            return out_mp3, verified_ar, f"EveryAyah ({reciter.split('_')[0]})"
+        except Exception as e:
+            print(f"EveryAyah ({reciter}) failed: {e}", flush=True)
+
+    # منبع ۲: API رسمی Quran.com v4
+    try:
+        r = requests.get(f"[https://api.quran.com/api/v4/recitations/7/by_ayah/](https://api.quran.com/api/v4/recitations/7/by_ayah/){s_num}:{a_num}", timeout=20)
+        if r.ok:
+            files = r.json().get("audio_files") or []
+            if files and files[0].get("url"):
+                u = files[0]["url"]
+                if not u.startswith("http"):
+                    u = f"[https://verses.quran.com/](https://verses.quran.com/){u.lstrip('/')}"
+                _download_and_validate_audio(u, raw_mp3, out_mp3)
+                print("Recitation downloaded from Quran.com v4", flush=True)
+                return out_mp3, verified_ar, "Quran.com (Alafasy)"
+    except Exception as e:
+        print(f"Quran.com v4 failed: {e}", flush=True)
+
+    # منبع ۳: api.alquran.cloud
+    for edition in ("ar.alafasy", "ar.husary"):
+        try:
+            q_res = requests.get(f"[https://api.alquran.cloud/v1/ayah/](https://api.alquran.cloud/v1/ayah/){s_num}:{a_num}/{edition}", timeout=20).json()
+            if q_res.get("code") == 200 and q_res.get("data", {}).get("audio"):
+                ar_t = q_res["data"].get("text") or verified_ar
+                _download_and_validate_audio(q_res["data"]["audio"], raw_mp3, out_mp3)
+                print(f"Recitation downloaded from AlQuran.cloud ({edition})", flush=True)
+                return out_mp3, ar_t, f"AlQuran.cloud ({edition})"
+        except Exception as e:
+            print(f"AlQuran.cloud ({edition}) failed: {e}", flush=True)
+
+    print("WARNING: All 3 Quran recitation sources failed!", flush=True)
+    return None, verified_ar, "ناموفق (نمایش کارت بدون صوت)"
+
+
 # ================= موسیقی پس‌زمینه هارمونیک و گرافیک تدوین =================
 
 def make_cinematic_pad(duration, volume=0.014):
-    """پد موسیقی هارمونیک و نرم (بدون صدای بوق تک‌فرکانس)"""
     def frame(t):
         arr = np.asarray(t, dtype=np.float64)
         breath = 0.65 + 0.35 * np.sin(2 * np.pi * 0.08 * arr)
@@ -605,10 +708,16 @@ def make_cinematic_pad(duration, volume=0.014):
     return AudioClip(frame, duration=duration, fps=44100).audio_fadein(1.4).audio_fadeout(2.0)
 
 
+def make_silent_audio(duration):
+    return AudioClip(
+        lambda t: [0.0, 0.0] if np.ndim(t) == 0 else np.zeros((len(t), 2)),
+        duration=duration,
+        fps=44100,
+    )
+
+
 def create_vignette_gradient_overlay(width=720, height=1280):
-    """گرادیان نرم بالا و پایین برای خوانایی سینمایی متن و زیرنویس"""
     arr = np.zeros((height, width, 4), dtype=np.uint8)
-    # سایه ملایم بالا (برای تایتل و رفرنس آیه)
     top_h = 230
     top_alpha = np.linspace(155, 0, top_h, dtype=np.uint8)[:, None]
     arr[:top_h, :, 0] = 6
@@ -616,7 +725,6 @@ def create_vignette_gradient_overlay(width=720, height=1280):
     arr[:top_h, :, 2] = 18
     arr[:top_h, :, 3] = top_alpha
 
-    # سایه نرم پایین (برای ناحیه زیرنویس)
     bot_h = 460
     bot_alpha = np.linspace(0, 210, bot_h, dtype=np.uint8)[:, None]
     arr[height - bot_h:, :, 0] = 6
@@ -638,7 +746,6 @@ def fit_clip_9_16(clip, target_w=720, target_h=1280):
 
 
 def match_clip_duration(clip, target_dur):
-    """تطبیق نرم مدت کلیپ با صدا بدون کشیدگی غیرطبیعی یا فریز شدن"""
     raw_d = clip.duration or 0.0
     if raw_d <= 0.1:
         return clip.set_duration(target_dur)
@@ -680,7 +787,6 @@ def create_title_card_overlay(topic, handle, width=720, height=1280):
 
 
 def create_story_subtitle_overlay(text, width=720, height=1280, top_badge=None):
-    """زیرنویس مرتب در ناحیه امن ریلز (بدون تداخل با دکمه‌های اینستاگرام)"""
     ov = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(ov)
     fa_sm = _get_fa_font(22)
@@ -703,18 +809,15 @@ def create_story_subtitle_overlay(text, width=720, height=1280, top_badge=None):
     if not clean:
         return np.array(ov)
 
-    # عرض محدود به ۵۴۰ پیکسل تا زیر دکمه‌های سمت راست اینستاگرام نرود
     lines = _wrap_rtl(clean, fa_sub, width - 160, draw, is_arabic=False)
     line_h = 50
     pad_y = 18
     box_h = len(lines) * line_h + pad_y * 2
 
-    # محاسبه عرض دقیق کادر متناسب با متن
     max_line_w = max(_measure_rtl(draw, ln, fa_sub, is_arabic=False)[0] for ln in lines)
     box_w = min(width - 96, max(280, max_line_w + 64))
     box_x1 = (width - box_w) // 2
     box_x2 = box_x1 + box_w
-    # ناحیه امن ریلز: فاصله ۲۷۵ پیکسل از پایین
     box_y2 = height - 275
     box_y1 = box_y2 - box_h
 
@@ -762,15 +865,15 @@ def create_quran_overlay(surah_label, arabic_text, persian_trans, handle, show_a
     _draw_rtl(draw, (W // 2, 110 + bh // 2), badge_text, fa_sm, (245, 229, 172, 255), anchor="mm")
 
     card_w = W - 92
-    ar_lines = _wrap_rtl(arabic_text, ar_lg, card_w - 60, draw, is_arabic=True) if show_arabic else []
+    ar_lines = _wrap_rtl(arabic_text, ar_lg, card_w - 60, draw, is_arabic=True) if show_arabic and arabic_text else []
     fa_lines = _wrap_rtl(_clean_persian_display(persian_trans), fa_md, card_w - 60, draw, is_arabic=False)
     total_h = 72 + len(ar_lines) * 62 + (30 if ar_lines else 0) + len(fa_lines) * 48
-    card_y = (H - total_h) // 2 - 20 if show_arabic else min(790, H - 250 - total_h)
+    card_y = max(190, (H - total_h) // 2 - 20) if show_arabic else min(790, H - 250 - total_h)
 
     draw.rounded_rectangle(
         [46, card_y, 46 + card_w, card_y + total_h],
         radius=28,
-        fill=(9, 17, 30, 212),
+        fill=(9, 17, 30, 215),
         outline=(212, 175, 55, 225),
         width=2,
     )
@@ -788,28 +891,11 @@ def create_quran_overlay(surah_label, arabic_text, persian_trans, handle, show_a
     return np.array(overlay)
 
 
-def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic):
-    for edition in ("ar.alafasy", "ar.husary", "ar.abdulbasitmurattal"):
-        try:
-            q_res = requests.get(f"[https://api.alquran.cloud/v1/ayah/](https://api.alquran.cloud/v1/ayah/){surah_num}:{ayah_num}/{edition}", timeout=25).json()
-            if q_res.get("code") == 200 and q_res.get("data", {}).get("audio"):
-                ar_text = q_res["data"].get("text") or fallback_arabic
-                raw_mp3 = "story_ayah_raw.mp3"
-                out_mp3 = "story_ayah.mp3"
-                with open(raw_mp3, "wb") as f:
-                    f.write(requests.get(q_res["data"]["audio"], timeout=40).content)
-                if _polish_audio_ffmpeg(raw_mp3, out_mp3):
-                    return out_mp3, ar_text
-                return raw_mp3, ar_text
-        except Exception:
-            continue
-    return None, fallback_arabic
-
-
 def get_or_generate_quran_connection(topic, scenes, tracker):
-    """خواندن آیه مرتبط ذخیره‌شده در سناریو یا انتخاب خودکار آن برای سفارش‌های قبلی"""
-    if scenes and isinstance(scenes[0], dict) and scenes[0].get("quran_connection"):
-        return scenes[0]["quran_connection"]
+    if scenes and isinstance(scenes[0], dict) and isinstance(scenes[0].get("quran_connection"), dict):
+        qc = scenes[0]["quran_connection"]
+        if qc.get("surah_number") and qc.get("ayah_number") and qc.get("persian_translation"):
+            return qc
 
     story_summary = " ".join([s.get("subtitle", "") for s in scenes])
     prompt = f"""
@@ -817,6 +903,7 @@ def get_or_generate_quran_connection(topic, scenes, tracker):
     عنوان داستان: «{topic}»
     متن داستان: «{story_summary}»
 
+    قانون مهم: surah_number و ayah_number حتماً عدد صحیح انگلیسی (مثل 13 و 28) باشند.
     خروجی دقیق JSON:
     {{
       "surah_number": 13,
@@ -842,7 +929,7 @@ def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
     CompositeVideoClip([clip], size=(720, 1280)).write_videofile(out_mp4, fps=24, codec="libx264", audio=False, logger=None)
 
 
-# ================= بخش A: پیج داستانی ۶ سکانسی + آیه مرتبط و تفسیر =================
+# ================= بخش A: پیج داستانی ۶ سکانسی + تلاوت آیه + ترجمه و تفسیر صوتی =================
 
 def run_story_page(page, tracker, existing_job=None, engine="flow"):
     voice_id = page.get("voice_id", "fa-IR-FaridNeural")
@@ -879,7 +966,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         1. یک "visual_anchor" به انگلیسی بنویس که ظاهر دقیق شخصیت اصلی و سبک فیلم‌برداری ({STYLE_PROMPTS.get(page.get('visual_style'), STYLE_PROMPTS['noir_thriller'])}) را قفل کند.
         2. دقیقاً ۶ سکانس بساز. در "video_prompt" حرکت دوربین و صحنه را به انگلیسی بنویس (بدون متن).
         3. در "narration_vocalized" متن گویندگی هر سکانس را به فارسی روان و تاثیرگذار (۱۰ تا ۱۴ کلمه) با اعراب‌گذاری دقیق بنویس و در "subtitle" همان جمله را بدون اعراب و با نیم‌فاصله استاندارد بنویس.
-        4. در "quran_connection" یک آیه دقیق، کوتاه (حداکثر ۱۸ کلمه عربی) و کاملاً مرتبط با پیام این داستان از قرآن کریم، همراه با شماره دقیق سوره و آیه، ترجمه روان و تفسیر کوتاه پیونددهنده داستان به آیه (۱۶ تا ۲۴ کلمه) قرار بده.
+        4. در "quran_connection" یک آیه دقیق، کوتاه (حداکثر ۱۸ کلمه عربی) و کاملاً مرتبط با پیام این داستان از قرآن کریم، همراه با شماره صحیح انگلیسی سوره و آیه، ترجمه روان و تفسیر کوتاه پیونددهنده داستان به آیه (۱۶ تا ۲۴ کلمه) قرار بده.
 
         فرمت دقیق JSON:
         {{
@@ -958,20 +1045,22 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         if len(local_raw_files) < len(scenes):
             raise RuntimeError(f"تعداد سکانس‌های دریافت‌شده ({len(local_raw_files)}) کمتر از {len(scenes)} است.")
 
-        # 1) استخراج آیه مرتبط قرآن + دانلود تلاوت واقعی
+        # 1) استخراج آیه مرتبط + دانلود قطعی تلاوت از ۳ منبع مستقل
         tracker.update(percent=84, stage="انتخاب آیه مرتبط و دریافت صوت تلاوت قرآن...")
         q_conn = get_or_generate_quran_connection(topic, scenes, tracker)
-        ayah_audio_path, verified_arabic = fetch_quran_recitation(
+        ayah_audio_path, verified_arabic, rec_source = fetch_quran_recitation(
             q_conn.get("surah_number", 13),
             q_conn.get("ayah_number", 28),
             q_conn.get("arabic_text", ""),
+            prefix="story_ayah",
         )
-        surah_label = q_conn.get("surah_ayah_label", "آیه مرتبط قرآن کریم")
-        persian_trans = q_conn.get("persian_translation", "")
-        tafsir_tts_text = q_conn.get("tafsir_vocalized") or q_conn.get("tafsir_subtitle", "")
+        surah_label = _clean_persian_display(q_conn.get("surah_ayah_label") or "آیه مرتبط قرآن کریم")
+        persian_trans = _clean_persian_display(q_conn.get("persian_translation") or "")
+        tafsir_tts_text = (q_conn.get("tafsir_vocalized") or q_conn.get("tafsir_subtitle") or "").strip()
         tafsir_sub_text = _clean_persian_display(q_conn.get("tafsir_subtitle") or tafsir_tts_text)
+        print(f"Quran finale ready: {surah_label} | rec_source={rec_source}", flush=True)
 
-        # 2) تدوین هر ۶ سکانس داستان با صدای طبیعی، زیرنویس پویا و ترنزیشن نرم
+        # 2) تدوین هر ۶ سکانس داستان با صدای طبیعی و زیرنویس پویا
         tracker.update(percent=86, stage="تولید صدای طبیعی و تدوین سینمایی هر ۶ سکانس...")
         vignette_arr = create_vignette_gradient_overlay(720, 1280)
         assembled_clips = []
@@ -985,10 +1074,9 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             used = generate_voice_smart(sc["narration_vocalized"], voice_id, v_file, style="story", allow_gemini_tts=allow_gemini_tts)
             tts_engine_used = used
             if used == "edge_tts":
-                allow_gemini_tts = False  # اگر سهمیه Gemini TTS پر بود برای بقیه معطل نشود
+                allow_gemini_tts = False
 
             v_aud = AudioFileClip(v_file)
-            # ۰.۵۵ ثانیه مکث تنفسی پس از پایان جمله برای ترنزیشن نرم
             target_dur = max(3.4, v_aud.duration + 0.55)
             print(f"Scene {idx + 1}/{len(scenes)}: audio={v_aud.duration:.2f}s -> clip={target_dur:.2f}s", flush=True)
 
@@ -996,14 +1084,12 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             vc = match_clip_duration(fit_clip_9_16(raw_vc, 720, 1280), target_dur)
             layers = [vc, ImageClip(vignette_arr).set_duration(target_dur)]
 
-            # تایتل طلایی آغازین فقط در سکانس اول
             if idx == 0:
                 t_dur = min(2.6, target_dur - 0.3)
                 title_clip = ImageClip(create_title_card_overlay(topic, page["handle"])).set_duration(t_dur).crossfadein(0.3).crossfadeout(0.4)
                 layers.append(title_clip)
 
-            # زیرنویس پویای ۲ ضربه‌ای هماهنگ با صدا
-            beats = _split_subtitle_beats(sc.get("subtitle", ""))
+            beats = _split_subtitle_beats(sc.get("subtitle", ""), max_words=8)
             if beats:
                 speak_span = max(1.5, v_aud.duration)
                 total_chars = sum(len(b) for b in beats) or 1
@@ -1012,8 +1098,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
                     b_dur = (speak_span * (len(beat) / total_chars)) if b_idx < len(beats) - 1 else (target_dur - cur_t)
                     b_dur = max(0.8, b_dur)
                     sub_img = create_story_subtitle_overlay(beat, 720, 1280)
-                    sub_clip = ImageClip(sub_img).set_start(cur_t).set_duration(b_dur).crossfadein(0.12)
-                    layers.append(sub_clip)
+                    layers.append(ImageClip(sub_img).set_start(cur_t).set_duration(b_dur).crossfadein(0.12))
                     cur_t += b_dur
 
             scene_comp = CompositeVideoClip(layers, size=(720, 1280)).set_audio(v_aud)
@@ -1021,51 +1106,69 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
                 scene_comp = scene_comp.crossfadein(crossfade_sec)
             assembled_clips.append(scene_comp)
 
-        # 3) بخش پایانی: تلاوت آیه مرتبط + کارت رفرنس + تفسیر پیونددهنده
-        tracker.update(percent=89, stage="افزودن تلاوت آیه مرتبط قرآن و تفسیر پایانی...")
+        # 3) بخش پایانی اول (قطعی): نمایش کارت سوره، متن عربی و ترجمه فارسی + پخش تلاوت واقعی
+        tracker.update(percent=89, stage="افزودن تلاوت آیه مرتبط، ترجمه فارسی و تفسیر صوتی...")
         finale_clips = []
-        # پس‌زمینه اسلوموشن و تیره‌شده از سکانس آخر و یکی مانده به آخر برای حفظ یکپارچگی بصری
         bg_indices = [len(scenes) - 1, max(0, len(scenes) - 2)]
 
         if ayah_audio_path and os.path.exists(ayah_audio_path):
             ay_aud = AudioFileClip(ayah_audio_path)
             if ay_aud.duration > 22:
                 ay_aud = ay_aud.subclip(0, 22).audio_fadeout(1.2)
-            rec_dur = ay_aud.duration + 0.7
-            bg_rec = match_clip_duration(
-                fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[0]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.42),
-                rec_dur,
-            )
-            q_card = create_quran_overlay(surah_label, verified_arabic, persian_trans, page["handle"], show_arabic=True)
-            rec_comp = CompositeVideoClip(
-                [bg_rec, ImageClip(q_card).set_duration(rec_dur).crossfadein(0.4)],
-                size=(720, 1280),
-            ).set_audio(ay_aud).crossfadein(0.45)
-            finale_clips.append(rec_comp)
+            rec_dur = max(4.5, ay_aud.duration + 0.7)
+        else:
+            rec_dur = 5.5
+            ay_aud = make_silent_audio(rec_dur)
 
+        bg_rec = match_clip_duration(
+            fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[0]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.38),
+            rec_dur,
+        )
+        q_card = create_quran_overlay(surah_label, verified_arabic, persian_trans, page["handle"], show_arabic=True)
+        rec_comp = CompositeVideoClip(
+            [bg_rec, ImageClip(q_card).set_duration(rec_dur).crossfadein(0.4)],
+            size=(720, 1280),
+        ).set_audio(ay_aud).crossfadein(0.45)
+        finale_clips.append(rec_comp)
+        print(f"Finale part 1 (Quran card + recitation) added: {rec_dur:.2f}s", flush=True)
+
+        # 4) بخش پایانی دوم (قطعی): خواندن ترجمه فارسی آیه + تفسیر کوتاه توسط گوینده
+        spoken_parts, sub_parts = [], []
+        if persian_trans:
+            spoken_parts.append(f"خداوند در {surah_label} می‌فرماید: {persian_trans}.")
+            sub_parts.append(persian_trans)
         if tafsir_tts_text:
+            spoken_parts.append(tafsir_tts_text)
+        if tafsir_sub_text:
+            sub_parts.append(tafsir_sub_text)
+
+        finale_narration_tts = " ".join(spoken_parts).strip()
+        finale_narration_sub = " ".join(sub_parts).strip()
+
+        if finale_narration_tts:
             taf_file = "story_tafsir.mp3"
-            generate_voice_smart(tafsir_tts_text, voice_id, taf_file, style="tafsir", allow_gemini_tts=allow_gemini_tts)
+            generate_voice_smart(finale_narration_tts, voice_id, taf_file, style="tafsir", allow_gemini_tts=allow_gemini_tts)
             taf_aud = AudioFileClip(taf_file)
-            taf_dur = max(3.5, taf_aud.duration + 0.8)
+            taf_dur = max(4.0, taf_aud.duration + 0.9)
             bg_taf = match_clip_duration(
-                fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[1]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.48),
+                fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[1]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.45),
                 taf_dur,
             )
             taf_layers = [bg_taf, ImageClip(vignette_arr).set_duration(taf_dur)]
-            taf_beats = _split_subtitle_beats(tafsir_sub_text)
+            taf_beats = _split_subtitle_beats(finale_narration_sub, max_words=8)
             if taf_beats:
-                speak_span = max(1.8, taf_aud.duration)
+                speak_span = max(2.0, taf_aud.duration)
                 total_chars = sum(len(b) for b in taf_beats) or 1
                 cur_t = 0.0
                 for b_idx, beat in enumerate(taf_beats):
                     b_dur = (speak_span * (len(beat) / total_chars)) if b_idx < len(taf_beats) - 1 else (taf_dur - cur_t)
-                    b_dur = max(0.9, b_dur)
+                    b_dur = max(0.85, b_dur)
                     sub_img = create_story_subtitle_overlay(beat, 720, 1280, top_badge=f"📖 {surah_label}")
                     taf_layers.append(ImageClip(sub_img).set_start(cur_t).set_duration(b_dur).crossfadein(0.15))
                     cur_t += b_dur
             taf_comp = CompositeVideoClip(taf_layers, size=(720, 1280)).set_audio(taf_aud).crossfadein(0.4)
             finale_clips.append(taf_comp)
+            print(f"Finale part 2 (Persian translation + tafsir narration) added: {taf_dur:.2f}s", flush=True)
 
         all_segments = assembled_clips + finale_clips
         tracker.update(percent=91, stage="مونتاژ نهایی، ترنزیشن‌ها و میکس موسیقی هارمونیک...")
@@ -1084,7 +1187,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             logger=None,
         )
 
-        # افزودن رفرنس آیه به کپشن اینستاگرام
         ayah_caption_block = f"\n\n📖 {surah_label}\n«{persian_trans}»"
         if surah_label not in full_caption:
             full_caption = f"{full_caption}{ayah_caption_block}".strip()
@@ -1102,7 +1204,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             r.raise_for_status()
             pub_status = "✅ در اینستاگرام منتشر شد"
 
-        clean_script = " ".join([s.get("subtitle", "") for s in scenes]) + f" | {surah_label}: {tafsir_sub_text}"
+        clean_script = " ".join([s.get("subtitle", "") for s in scenes]) + f" | {surah_label}: {finale_narration_sub}"
         supabase.table("story_jobs").update({"video_url": video_url, "caption": full_caption, "status": "completed"}).eq("id", job_id).execute()
         supabase.table("posts").insert({
             "page_id": page["id"],
@@ -1119,6 +1221,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
             f"📌 <b>عنوان:</b> {html.escape(topic)}\n"
             f"📖 <b>آیه مرتبط:</b> {html.escape(surah_label)}\n"
+            f"🔊 <b>تلاوت قرآن:</b> {html.escape(rec_source)}\n"
             f"🎙 <b>موتور صدا:</b> {voice_label}\n"
             f"📡 <b>وضعیت انتشار:</b> {pub_status}"
         )
@@ -1163,7 +1266,9 @@ def run_quran_page(page, tracker):
     data["image_prompts"] = data["image_prompts"][:scene_count]
     tracker.update(percent=30, topic=data["topic"], stage="دریافت صوت تلاوت قرآن...")
 
-    ayah_path, verified_ar = fetch_quran_recitation(data["surah_number"], data["ayah_number"], data["arabic_text"])
+    ayah_path, verified_ar, _ = fetch_quran_recitation(
+        data["surah_number"], data["ayah_number"], data["arabic_text"], prefix="quran_ayah"
+    )
     data["arabic_text"] = verified_ar
 
     tracker.update(percent=40, stage="تولید صدای نریشن فارسی...")
@@ -1189,7 +1294,7 @@ def run_quran_page(page, tracker):
         ay_audio = AudioFileClip(ayah_path)
         if ay_audio.duration > 24:
             ay_audio = ay_audio.subclip(0, 24).audio_fadeout(1.2)
-        silence = AudioClip(lambda t: [0.0, 0.0] if np.ndim(t) == 0 else np.zeros((len(t), 2)), duration=0.6, fps=44100)
+        silence = make_silent_audio(0.6)
         segs.extend([ay_audio, silence])
         rec_dur = ay_audio.duration + 0.6
     segs.append(nar_audio)
