@@ -31,6 +31,11 @@ from moviepy.editor import (
     vfx,
 )
 
+try:
+    from proglog import ProgressBarLogger
+except Exception:
+    ProgressBarLogger = None
+
 if not hasattr(Image, "ANTIALIAS"):
     Image.ANTIALIAS = Image.LANCZOS
 
@@ -103,7 +108,10 @@ class LiveProgressTracker:
         self.stage = "آماده‌سازی..."
         self.topic = ""
         self.retry_note = ""
+        self.completed_steps = []
         self.last_text = ""
+        self.last_edit_ts = 0.0
+        self.rate_limited_until = 0.0
 
     def _render_bar(self, percent):
         filled = max(0, min(10, round(percent / 10)))
@@ -123,6 +131,11 @@ class LiveProgressTracker:
             supabase.table("pages").update({"custom_topic": ""}).eq("id", self.page_id).execute()
             raise InterruptedError("عملیات توسط مدیر لغو شد.")
 
+    def _add_done(self, note):
+        clean = str(note or "").strip()
+        if clean and (not self.completed_steps or self.completed_steps[-1] != clean):
+            self.completed_steps.append(clean)
+
     def _build_text(self):
         lines = [
             f"🎛️ <b>{html.escape(self.page_handle)} | مانیتورینگ زنده</b>",
@@ -130,19 +143,67 @@ class LiveProgressTracker:
             f"📊 پیشرفت: <b>{self.percent}%</b>",
             self._render_bar(self.percent),
             "",
-            f"⚙️ <b>مرحله:</b> {html.escape(self.stage)}",
         ]
         if self.topic:
             lines.append(f"📌 <b>موضوع:</b> {html.escape(self.topic)}")
+        lines.append(f"⏳ <b>مرحله فعلی:</b> {html.escape(self.stage)}")
+
+        if self.completed_steps:
+            visible_steps = self.completed_steps[-10:]
+            lines.append("\n📋 <b>مراحل انجام‌شده:</b>")
+            if len(self.completed_steps) > 10:
+                lines.append(f"<i>(... و {len(self.completed_steps) - 10} مرحله قبلی)</i>")
+            for st in visible_steps:
+                lines.append(f"✅ {html.escape(st)}")
+
         if self.retry_note:
             lines.append(f"\n🚨 <b>هشدار / تلاش مجدد:</b>\n<code>{html.escape(self.retry_note)}</code>")
         return "\n".join(lines)
+
+    def _edit_all(self, text, reply_markup=None, force=False):
+        now = time.time()
+        if now < self.rate_limited_until:
+            if not force:
+                return
+            time.sleep(min(5.0, max(0.0, self.rate_limited_until - now)))
+
+        if not force and (now - self.last_edit_ts) < 1.2:
+            time.sleep(1.2 - (now - self.last_edit_ts))
+
+        self.last_edit_ts = time.time()
+        for cid in self.chat_ids:
+            if cid not in self.message_ids:
+                continue
+            payload = {
+                "chat_id": cid,
+                "message_id": self.message_ids[cid],
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            }
+            if reply_markup is not None:
+                payload["reply_markup"] = reply_markup
+            try:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+                    json=payload,
+                    timeout=15,
+                ).json()
+                if not resp.get("ok"):
+                    if resp.get("error_code") == 429:
+                        wait_s = int((resp.get("parameters") or {}).get("retry_after", 3))
+                        self.rate_limited_until = time.time() + wait_s + 0.5
+                    elif "message is not modified" not in str(resp.get("description", "")).lower():
+                        print(f"Telegram edit warning ({cid}): {resp.get('description')}", flush=True)
+            except Exception as e:
+                print(f"Telegram edit exception ({cid}): {e}", flush=True)
 
     def start(self, stage="اتصال و بررسی تنظیمات پیج...", percent=5):
         self.percent = percent
         self.stage = stage
         text = self._build_text()
         self.last_text = text
+        print(f"[{self.percent}%] {self.stage}", flush=True)
         for cid in self.chat_ids:
             try:
                 r = requests.post(
@@ -155,8 +216,10 @@ class LiveProgressTracker:
             except Exception as e:
                 print(f"Telegram start error ({cid}):", e, flush=True)
 
-    def update(self, percent=None, stage=None, topic=None, retry_note=None):
+    def update(self, percent=None, stage=None, topic=None, retry_note=None, done_note=None, force=False):
         self.check_cancelled()
+        if done_note:
+            self._add_done(done_note)
         if percent is not None:
             self.percent = percent
         if stage is not None:
@@ -166,30 +229,15 @@ class LiveProgressTracker:
         if retry_note is not None:
             self.retry_note = retry_note
 
+        print(f"[{self.percent}%] {self.stage}", flush=True)
         text = self._build_text()
         if text == self.last_text:
             return
         self.last_text = text
-
-        for cid in self.chat_ids:
-            try:
-                if cid in self.message_ids:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
-                        json={
-                            "chat_id": cid,
-                            "message_id": self.message_ids[cid],
-                            "text": text,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                            "reply_markup": self._cancel_kb(),
-                        },
-                        timeout=15,
-                    )
-            except Exception:
-                pass
+        self._edit_all(text, reply_markup=self._cancel_kb(), force=force)
 
     def handoff_to_local_flow(self, job_id):
+        self._add_done("سناریوی ۶ سکانسی و آیه مرتبط تولید و ذخیره شد")
         text = (
             f"📝 <b>سناریوی ۶ سکانسی «{html.escape(self.topic)}» آماده شد!</b>\n"
             f"🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ <b>30%</b>\n\n"
@@ -202,16 +250,7 @@ class LiveProgressTracker:
                 [{"text": "🛑 لغو عملیات", "callback_data": f"act:cancel_job:{job_id}"}],
             ]
         }
-        for cid in self.chat_ids:
-            try:
-                if cid in self.message_ids:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
-                        json={"chat_id": cid, "message_id": self.message_ids[cid], "text": text, "parse_mode": "HTML", "reply_markup": kb},
-                        timeout=15,
-                    )
-            except Exception:
-                pass
+        self._edit_all(text, reply_markup=kb, force=True)
 
     def complete(self, summary_html, video_url=None, video_file_path=None):
         handle_clean = self.page_handle.replace("@", "")
@@ -221,22 +260,10 @@ class LiveProgressTracker:
             buttons[0].insert(0, {"text": "🎬 دانلود ویدیو", "url": video_url})
         buttons.append([{"text": "🏠 منوی اصلی ربات", "callback_data": "act:main"}])
 
-        for cid in self.chat_ids:
-            try:
-                if cid in self.message_ids:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
-                        json={
-                            "chat_id": cid,
-                            "message_id": self.message_ids[cid],
-                            "text": summary_html,
-                            "parse_mode": "HTML",
-                            "disable_web_page_preview": True,
-                            "reply_markup": {"inline_keyboard": buttons},
-                        },
-                        timeout=15,
-                    )
-                if video_file_path and os.path.exists(video_file_path):
+        self._edit_all(summary_html, reply_markup={"inline_keyboard": buttons}, force=True)
+        if video_file_path and os.path.exists(video_file_path):
+            for cid in self.chat_ids:
+                try:
                     with open(video_file_path, "rb") as vf:
                         requests.post(
                             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendVideo",
@@ -244,30 +271,55 @@ class LiveProgressTracker:
                             files={"video": vf},
                             timeout=120,
                         )
-            except Exception as e:
-                print(f"Telegram complete error ({cid}):", e, flush=True)
+                except Exception as e:
+                    print(f"Telegram sendVideo error ({cid}):", e, flush=True)
 
     def fail(self, error_msg):
         short_err = str(error_msg)[:600]
         is_cancel = "لغو شد" in short_err
         title = "🛑 <b>عملیات متوقف شد</b>" if is_cancel else f"❌ <b>خطا در اجرای پیج {html.escape(self.page_handle)}</b>"
         text = f"{title}\n\n📍 <b>مرحله ({self.percent}%):</b> {html.escape(self.stage)}\n📝 <code>{html.escape(short_err)}</code>"
-        for cid in self.chat_ids:
-            try:
-                if cid in self.message_ids:
-                    requests.post(
-                        f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
-                        json={
-                            "chat_id": cid,
-                            "message_id": self.message_ids[cid],
-                            "text": text,
-                            "parse_mode": "HTML",
-                            "reply_markup": {"inline_keyboard": [[{"text": "🏠 منوی اصلی", "callback_data": "act:main"}]]},
-                        },
-                        timeout=15,
+        self._edit_all(
+            text,
+            reply_markup={"inline_keyboard": [[{"text": "🏠 منوی اصلی", "callback_data": "act:main"}]]},
+            force=True,
+        )
+
+
+def make_render_logger(tracker, start_pct=94, end_pct=96):
+    if ProgressBarLogger is None or tracker is None:
+        return None
+
+    class MoviePyTelegramLogger(ProgressBarLogger):
+        def __init__(self):
+            super().__init__()
+            self.last_reported = -1
+            self.last_ts = 0.0
+
+        def bars_callback(self, bar, attr, value, old_value=None):
+            if bar != "t" or attr != "index":
+                return
+            total = (self.bars.get("t") or {}).get("total") or 0
+            if total <= 0:
+                return
+            frac = min(1.0, max(0.0, value / total))
+            pct_int = int(frac * 100)
+            now = time.time()
+            if (pct_int >= self.last_reported + 20 and (now - self.last_ts) >= 3.5) or (pct_int == 100 and self.last_reported < 100):
+                self.last_reported = pct_int
+                self.last_ts = now
+                mapped = start_pct + int(frac * (end_pct - start_pct))
+                try:
+                    tracker.update(
+                        percent=mapped,
+                        stage=f"رندر و کدگذاری نهایی ویدیو MP4 ({pct_int}%)...",
                     )
-            except Exception:
-                pass
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+
+    return MoviePyTelegramLogger()
 
 
 def _parse_json_response(raw_text):
@@ -282,7 +334,7 @@ def _parse_json_response(raw_text):
     return json.loads(cleaned)
 
 
-def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_mode=True):
+def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_mode=True, stage_label="نگارش سناریو و انتخاب آیه مرتبط"):
     models = [
         "gemini-2.5-pro",
         "gemini-3.1-pro-preview",
@@ -299,18 +351,25 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_
             try:
                 if tracker:
                     label = (
-                        "نگارش سناریو و انتخاب آیه مرتبط..."
-                        if idx == 0 and attempt == 0
-                        else f"نگارش سناریو با {model_name} (تلاش {attempt + 1})..."
+                        f"{stage_label} ({model_name})..."
+                        if attempt == 0
+                        else f"{stage_label} با {model_name} (تلاش {attempt + 1})..."
                     )
-                    tracker.update(percent=min(28, stage_base_percent + idx * 2), stage=label, retry_note="")
+                    pct = min(stage_base_percent + 10, stage_base_percent + idx)
+                    tracker.update(percent=pct, stage=label)
                 res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
-                return _parse_json_response(res.text) if json_mode else (res.text or "").strip()
+                parsed = _parse_json_response(res.text) if json_mode else (res.text or "").strip()
+                if tracker and tracker.retry_note:
+                    tracker.update(retry_note="")
+                return parsed
             except InterruptedError:
                 raise
             except Exception as e:
                 err_str = str(e)
                 errors_log.append(f"{model_name}: {err_str[:110]}")
+                if tracker:
+                    next_hint = "تلاش مجدد..." if attempt == 0 and "404" not in err_str else "سوییچ به مدل جایگزین..."
+                    tracker.update(retry_note=f"خطا در {model_name}: {err_str[:90]} | {next_hint}")
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     break
                 if attempt == 0:
@@ -321,8 +380,13 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_
             m_name = getattr(m, "name", "").replace("models/", "")
             if "gemini" in m_name and not any(x in m_name for x in ["embedding", "imagen", "veo", "tts", "aqa"]):
                 try:
+                    if tracker:
+                        tracker.update(stage=f"{stage_label} با مدل کشف‌شده ({m_name})...")
                     res = client.models.generate_content(model=m_name, contents=prompt, config=cfg)
-                    return _parse_json_response(res.text) if json_mode else (res.text or "").strip()
+                    parsed = _parse_json_response(res.text) if json_mode else (res.text or "").strip()
+                    if tracker:
+                        tracker.update(retry_note="")
+                    return parsed
                 except Exception as e:
                     errors_log.append(f"auto-{m_name}: {str(e)[:90]}")
     except Exception:
@@ -470,7 +534,6 @@ def _wrap_rtl(text, font, max_w, draw, is_arabic=False):
 
 
 def _split_subtitle_beats(text, max_words=8):
-    """تقسیم هوشمند متن فارسی به ضرب‌های کوتاه ۶ تا ۹ کلمه‌ای با احترام به علائم نگارشی"""
     clean = _clean_persian_display(text)
     if not clean:
         return []
@@ -575,13 +638,16 @@ async def _generate_voice_edge(text, voice_id, out_path, rate="-3%", pitch="-2Hz
     await edge_tts.Communicate(text, voice_id, rate=rate, pitch=pitch).save(out_path)
 
 
-def generate_voice_smart(text, voice_id, out_mp3, style="story", allow_gemini_tts=True):
+def generate_voice_smart(text, voice_id, out_mp3, style="story", allow_gemini_tts=True, tracker=None):
     if allow_gemini_tts:
         try:
             _generate_voice_gemini_tts(text, voice_id, out_mp3, style=style)
             return "gemini_tts"
         except Exception as e:
-            print(f"Gemini TTS fallback to Edge-TTS: {str(e)[:160]}", flush=True)
+            err_short = str(e)[:110]
+            print(f"Gemini TTS fallback to Edge-TTS: {err_short}", flush=True)
+            if tracker:
+                tracker.update(retry_note=f"Gemini TTS در دسترس نبود ({err_short})؛ ادامه با Edge-TTS بهینه‌شده...")
 
     raw_edge = out_mp3 + ".edge.mp3"
     asyncio.run(_generate_voice_edge(text, voice_id, raw_edge, rate="-3%", pitch="-2Hz"))
@@ -638,7 +704,7 @@ def _fetch_verified_arabic_text(surah_num, ayah_num, fallback_arabic):
     return fallback_arabic
 
 
-def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_ayah"):
+def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_ayah", tracker=None):
     s_num = max(1, min(114, _parse_int_safe(surah_num, 13)))
     a_num = max(1, _parse_int_safe(ayah_num, 1))
     print(f"Fetching Quran recitation for {s_num}:{a_num}...", flush=True)
@@ -647,15 +713,19 @@ def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_a
     raw_mp3 = f"{prefix}_raw.mp3"
     out_mp3 = f"{prefix}.mp3"
 
-    # منبع ۱: سرور مستقیم EveryAyah (سریع‌ترین و پایدارترین روی GitHub Actions)
+    # منبع ۱: سرور مستقیم EveryAyah
     for reciter in ("Alafasy_128kbps", "Husary_128kbps", "Abdul_Basit_Murattal_192kbps"):
         url = f"[https://everyayah.com/data/](https://everyayah.com/data/){reciter}/{s_num:03d}{a_num:03d}.mp3"
         try:
             _download_and_validate_audio(url, raw_mp3, out_mp3)
             print(f"Recitation downloaded from EveryAyah ({reciter})", flush=True)
+            if tracker and tracker.retry_note:
+                tracker.update(retry_note="")
             return out_mp3, verified_ar, f"EveryAyah ({reciter.split('_')[0]})"
         except Exception as e:
             print(f"EveryAyah ({reciter}) failed: {e}", flush=True)
+            if tracker:
+                tracker.update(retry_note=f"خطا در EveryAyah ({reciter.split('_')[0]}): تلاش با منبع بعدی...")
 
     # منبع ۲: API رسمی Quran.com v4
     try:
@@ -668,9 +738,13 @@ def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_a
                     u = f"[https://verses.quran.com/](https://verses.quran.com/){u.lstrip('/')}"
                 _download_and_validate_audio(u, raw_mp3, out_mp3)
                 print("Recitation downloaded from Quran.com v4", flush=True)
+                if tracker:
+                    tracker.update(retry_note="")
                 return out_mp3, verified_ar, "Quran.com (Alafasy)"
     except Exception as e:
         print(f"Quran.com v4 failed: {e}", flush=True)
+        if tracker:
+            tracker.update(retry_note="خطا در Quran.com؛ تلاش با AlQuran.cloud...")
 
     # منبع ۳: api.alquran.cloud
     for edition in ("ar.alafasy", "ar.husary"):
@@ -680,6 +754,8 @@ def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_a
                 ar_t = q_res["data"].get("text") or verified_ar
                 _download_and_validate_audio(q_res["data"]["audio"], raw_mp3, out_mp3)
                 print(f"Recitation downloaded from AlQuran.cloud ({edition})", flush=True)
+                if tracker:
+                    tracker.update(retry_note="")
                 return out_mp3, ar_t, f"AlQuran.cloud ({edition})"
         except Exception as e:
             print(f"AlQuran.cloud ({edition}) failed: {e}", flush=True)
@@ -915,7 +991,13 @@ def get_or_generate_quran_connection(topic, scenes, tracker):
       "tafsir_subtitle": "همان متن تفسیر به فارسی تمیز و بدون اعراب برای زیرنویس"
     }}
     """
-    return call_gemini_with_fallback(prompt, tracker=tracker, stage_base_percent=83, json_mode=True)
+    return call_gemini_with_fallback(
+        prompt,
+        tracker=tracker,
+        stage_base_percent=84,
+        json_mode=True,
+        stage_label="انتخاب آیه مرتبط و تفسیر",
+    )
 
 
 def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
@@ -944,6 +1026,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         tracker.job_id = job_id
         tracker.topic = topic
     else:
+        tracker.update(percent=10, stage="بررسی موضوع و تاریخچه داستان‌های قبلی پیج...", done_note="تنظیمات پیج بررسی شد")
         custom_topic = (page.get("custom_topic") or "").strip()
         if custom_topic == "__CANCEL__":
             supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
@@ -992,7 +1075,13 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
           ]
         }}
         """
-        data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=12, json_mode=True)
+        data = call_gemini_with_fallback(
+            prompt,
+            tracker,
+            stage_base_percent=14,
+            json_mode=True,
+            stage_label="نگارش سناریوی ۶ سکانسی و انتخاب آیه مرتبط",
+        )
         topic = _clean_persian_display(data["topic"])
         anchor = data.get("visual_anchor", "")
         scenes = data["scenes"][:6]
@@ -1001,6 +1090,12 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         full_caption = f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip()
         completed_urls = []
 
+        tracker.update(
+            percent=27,
+            topic=topic,
+            stage="ثبت سناریو و پرامپت‌ها در دیتابیس Supabase...",
+            done_note="سناریو و آیه مرتبط آماده شد",
+        )
         initial_status = "waiting_local_flow" if engine == "flow" else "processing_cf"
         inserted = supabase.table("story_jobs").insert({
             "page_id": page["id"],
@@ -1014,7 +1109,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         }).execute()
         job_id = inserted.data[0]["id"]
         tracker.job_id = job_id
-        tracker.topic = topic
 
     if engine == "flow" and len(completed_urls) < len(scenes):
         supabase.table("story_jobs").update({"status": "waiting_local_flow", "engine_mode": "flow"}).eq("id", job_id).execute()
@@ -1022,46 +1116,75 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         return
 
     try:
+        total_scenes = len(scenes)
         local_raw_files = {}
+
+        # ۱) دانلود تک‌تک سکانس‌های ساخته‌شده از فضای ابری
         if completed_urls:
-            tracker.update(percent=82, stage=f"دریافت {len(completed_urls)} سکانس از فضای ابری...")
-            for idx, url in enumerate(completed_urls[:len(scenes)]):
+            dl_list = completed_urls[:total_scenes]
+            tracker.update(
+                percent=81,
+                stage=f"دانلود سکانس ۱ از {len(dl_list)} از Supabase...",
+                done_note="پروژه از دیتابیس بازیابی شد",
+            )
+            for idx, url in enumerate(dl_list):
+                tracker.check_cancelled()
+                dl_pct = 81 + int(((idx + 1) / max(1, len(dl_list))) * 2)
+                tracker.update(percent=dl_pct, stage=f"دانلود سکانس {idx + 1} از {len(dl_list)} از فضای ابری...")
                 raw_path = f"story_raw_{idx}.mp4"
                 with open(raw_path, "wb") as f:
                     f.write(requests.get(url, timeout=120).content)
                 local_raw_files[idx] = raw_path
+            tracker.update(percent=83, stage="بررسی آیه مرتبط قرآن...", done_note=f"دانلود کامل {len(dl_list)} سکانس انجام شد")
 
+        # در حالت موتور جایگزین Cloudflare AI
         start_idx = len(local_raw_files)
-        if engine == "cloudflare" and start_idx < len(scenes):
-            for idx in range(start_idx, len(scenes)):
+        if engine == "cloudflare" and start_idx < total_scenes:
+            for idx in range(start_idx, total_scenes):
                 tracker.check_cancelled()
-                pct = 32 + int((idx / len(scenes)) * 48)
-                tracker.update(percent=pct, stage=f"ساخت سکانس {idx + 1} از {len(scenes)} (Cloudflare AI)...")
+                pct = 32 + int((idx / total_scenes) * 48)
+                tracker.update(percent=pct, stage=f"تصویرسازی و ساخت کلیپ سکانس {idx + 1} از {total_scenes} (Cloudflare AI)...")
                 raw_mp4 = f"story_raw_{idx}.mp4"
                 full_p = f"{anchor}. {scenes[idx]['video_prompt']}" if anchor else scenes[idx]["video_prompt"]
                 _render_scene_cloudflare_fallback(full_p, raw_mp4, duration=5.0)
                 local_raw_files[idx] = raw_mp4
+                tracker.update(
+                    percent=min(80, pct + 7),
+                    stage=f"آماده‌سازی سکانس بعدی...",
+                    done_note=f"سکانس {idx + 1} از {total_scenes} با Cloudflare AI ساخته شد",
+                )
 
-        if len(local_raw_files) < len(scenes):
-            raise RuntimeError(f"تعداد سکانس‌های دریافت‌شده ({len(local_raw_files)}) کمتر از {len(scenes)} است.")
+        if len(local_raw_files) < total_scenes:
+            raise RuntimeError(f"تعداد سکانس‌های دریافت‌شده ({len(local_raw_files)}) کمتر از {total_scenes} است.")
 
-        # 1) استخراج آیه مرتبط + دانلود قطعی تلاوت از ۳ منبع مستقل
-        tracker.update(percent=84, stage="انتخاب آیه مرتبط و دریافت صوت تلاوت قرآن...")
+        # ۲) استخراج آیه مرتبط + دانلود قطعی تلاوت از ۳ منبع مستقل
+        tracker.update(percent=84, stage="استخراج آیه مرتبط و ترجمه فارسی...")
         q_conn = get_or_generate_quran_connection(topic, scenes, tracker)
+        surah_label = _clean_persian_display(q_conn.get("surah_ayah_label") or "آیه مرتبط قرآن کریم")
+        persian_trans = _clean_persian_display(q_conn.get("persian_translation") or "")
+        tafsir_tts_text = (q_conn.get("tafsir_vocalized") or q_conn.get("tafsir_subtitle") or "").strip()
+        tafsir_sub_text = _clean_persian_display(q_conn.get("tafsir_subtitle") or tafsir_tts_text)
+
+        tracker.update(
+            percent=85,
+            stage=f"دریافت متن رسمی و دانلود صوت تلاوت ({surah_label})...",
+            done_note=f"آیه مرتبط انتخاب شد: {surah_label}",
+        )
         ayah_audio_path, verified_arabic, rec_source = fetch_quran_recitation(
             q_conn.get("surah_number", 13),
             q_conn.get("ayah_number", 28),
             q_conn.get("arabic_text", ""),
             prefix="story_ayah",
+            tracker=tracker,
         )
-        surah_label = _clean_persian_display(q_conn.get("surah_ayah_label") or "آیه مرتبط قرآن کریم")
-        persian_trans = _clean_persian_display(q_conn.get("persian_translation") or "")
-        tafsir_tts_text = (q_conn.get("tafsir_vocalized") or q_conn.get("tafsir_subtitle") or "").strip()
-        tafsir_sub_text = _clean_persian_display(q_conn.get("tafsir_subtitle") or tafsir_tts_text)
         print(f"Quran finale ready: {surah_label} | rec_source={rec_source}", flush=True)
+        tracker.update(
+            percent=86,
+            stage="شروع تولید صدا و تدوین سکانس‌های داستان...",
+            done_note=f"صوت تلاوت آماده شد ({rec_source})",
+        )
 
-        # 2) تدوین هر ۶ سکانس داستان با صدای طبیعی و زیرنویس پویا
-        tracker.update(percent=86, stage="تولید صدای طبیعی و تدوین سینمایی هر ۶ سکانس...")
+        # ۳) تدوین تک‌تک سکانس‌های داستان با گزارش لحظه‌ای برای هر سکانس
         vignette_arr = create_vignette_gradient_overlay(720, 1280)
         assembled_clips = []
         tts_engine_used = "gemini_tts"
@@ -1070,16 +1193,32 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
 
         for idx, sc in enumerate(scenes):
             tracker.check_cancelled()
+            sc_pct = 86 + int((idx / max(1, total_scenes)) * 5)
+            tracker.update(
+                percent=sc_pct,
+                stage=f"سکانس {idx + 1} از {total_scenes}: تولید صدای نریشن فارسی...",
+            )
             v_file = f"story_v_{idx}.mp3"
-            used = generate_voice_smart(sc["narration_vocalized"], voice_id, v_file, style="story", allow_gemini_tts=allow_gemini_tts)
+            used = generate_voice_smart(
+                sc["narration_vocalized"],
+                voice_id,
+                v_file,
+                style="story",
+                allow_gemini_tts=allow_gemini_tts,
+                tracker=tracker,
+            )
             tts_engine_used = used
             if used == "edge_tts":
                 allow_gemini_tts = False
 
             v_aud = AudioFileClip(v_file)
             target_dur = max(3.4, v_aud.duration + 0.55)
-            print(f"Scene {idx + 1}/{len(scenes)}: audio={v_aud.duration:.2f}s -> clip={target_dur:.2f}s", flush=True)
+            print(f"Scene {idx + 1}/{total_scenes}: audio={v_aud.duration:.2f}s -> clip={target_dur:.2f}s", flush=True)
 
+            tracker.update(
+                percent=sc_pct,
+                stage=f"سکانس {idx + 1} از {total_scenes}: تنظیم کادر 9:16 و زیرنویس پویا...",
+            )
             raw_vc = VideoFileClip(local_raw_files[idx]).without_audio()
             vc = match_clip_duration(fit_clip_9_16(raw_vc, 720, 1280), target_dur)
             layers = [vc, ImageClip(vignette_arr).set_duration(target_dur)]
@@ -1105,11 +1244,16 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             if idx > 0:
                 scene_comp = scene_comp.crossfadein(crossfade_sec)
             assembled_clips.append(scene_comp)
+            tracker.update(
+                percent=min(91, sc_pct + 1),
+                stage=f"آماده‌سازی مرحله بعدی...",
+                done_note=f"سکانس {idx + 1} از {total_scenes} تدوین شد ({target_dur:.1f} ثانیه)",
+            )
 
-        # 3) بخش پایانی اول (قطعی): نمایش کارت سوره، متن عربی و ترجمه فارسی + پخش تلاوت واقعی
-        tracker.update(percent=89, stage="افزودن تلاوت آیه مرتبط، ترجمه فارسی و تفسیر صوتی...")
+        # ۴) بخش پایانی اول: کارت سوره و آیه + تلاوت واقعی
+        tracker.update(percent=91, stage=f"طراحی کارت آیه و همگام‌سازی تلاوت ({surah_label})...")
         finale_clips = []
-        bg_indices = [len(scenes) - 1, max(0, len(scenes) - 2)]
+        bg_indices = [total_scenes - 1, max(0, total_scenes - 2)]
 
         if ayah_audio_path and os.path.exists(ayah_audio_path):
             ay_aud = AudioFileClip(ayah_audio_path)
@@ -1132,7 +1276,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         finale_clips.append(rec_comp)
         print(f"Finale part 1 (Quran card + recitation) added: {rec_dur:.2f}s", flush=True)
 
-        # 4) بخش پایانی دوم (قطعی): خواندن ترجمه فارسی آیه + تفسیر کوتاه توسط گوینده
+        # ۵) بخش پایانی دوم: روایت صوتی ترجمه فارسی آیه + تفسیر کوتاه
         spoken_parts, sub_parts = [], []
         if persian_trans:
             spoken_parts.append(f"خداوند در {surah_label} می‌فرماید: {persian_trans}.")
@@ -1146,10 +1290,24 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         finale_narration_sub = " ".join(sub_parts).strip()
 
         if finale_narration_tts:
+            tracker.update(
+                percent=92,
+                stage="تولید صدای ترجمه فارسی آیه و تفسیر پایانی...",
+                done_note=f"بخش تلاوت و کارت آیه آماده شد ({rec_dur:.1f} ثانیه)",
+            )
             taf_file = "story_tafsir.mp3"
-            generate_voice_smart(finale_narration_tts, voice_id, taf_file, style="tafsir", allow_gemini_tts=allow_gemini_tts)
+            generate_voice_smart(
+                finale_narration_tts,
+                voice_id,
+                taf_file,
+                style="tafsir",
+                allow_gemini_tts=allow_gemini_tts,
+                tracker=tracker,
+            )
             taf_aud = AudioFileClip(taf_file)
             taf_dur = max(4.0, taf_aud.duration + 0.9)
+
+            tracker.update(percent=93, stage="تدوین زیرنویس ترجمه فارسی و تفسیر...")
             bg_taf = match_clip_duration(
                 fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[1]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.45),
                 taf_dur,
@@ -1169,14 +1327,26 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             taf_comp = CompositeVideoClip(taf_layers, size=(720, 1280)).set_audio(taf_aud).crossfadein(0.4)
             finale_clips.append(taf_comp)
             print(f"Finale part 2 (Persian translation + tafsir narration) added: {taf_dur:.2f}s", flush=True)
+            tracker.update(
+                percent=94,
+                stage="مونتاژ نهایی، اعمال ترنزیشن‌ها و میکس موسیقی پس‌زمینه...",
+                done_note=f"بخش ترجمه فارسی و تفسیر آماده شد ({taf_dur:.1f} ثانیه)",
+            )
+        else:
+            tracker.update(
+                percent=94,
+                stage="مونتاژ نهایی، اعمال ترنزیشن‌ها و میکس موسیقی پس‌زمینه...",
+                done_note=f"بخش تلاوت و کارت آیه آماده شد ({rec_dur:.1f} ثانیه)",
+            )
 
+        # ۶) رندر نهایی با گزارش زنده پیشرفت کدگذاری
         all_segments = assembled_clips + finale_clips
-        tracker.update(percent=91, stage="مونتاژ نهایی، ترنزیشن‌ها و میکس موسیقی هارمونیک...")
         final_timeline = concatenate_videoclips(all_segments, padding=-crossfade_sec, method="compose")
         amb = make_cinematic_pad(final_timeline.duration, volume=0.013)
         final_reel = final_timeline.set_audio(CompositeAudioClip([final_timeline.audio, amb]))
 
         out_file = f"story_{int(time.time())}.mp4"
+        tracker.update(percent=94, stage="شروع رندر و کدگذاری نهایی فایل MP4 (0%)...")
         final_reel.write_videofile(
             out_file,
             fps=24,
@@ -1184,19 +1354,27 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             audio_codec="aac",
             audio_bitrate="192k",
             preset="medium",
-            logger=None,
+            logger=make_render_logger(tracker, start_pct=94, end_pct=96),
         )
 
         ayah_caption_block = f"\n\n📖 {surah_label}\n«{persian_trans}»"
         if surah_label not in full_caption:
             full_caption = f"{full_caption}{ayah_caption_block}".strip()
 
-        tracker.update(percent=94, stage="آپلود ویدیوی نهایی در فضای ابری Supabase...")
+        tracker.update(
+            percent=97,
+            stage="آپلود ویدیوی نهایی در فضای ابری Supabase...",
+            done_note=f"رندر نهایی MP4 کامل شد ({final_timeline.duration:.0f} ثانیه)",
+        )
         with open(out_file, "rb") as f:
             supabase.storage.from_("videos").upload(f"stories/{out_file}", f, {"content-type": "video/mp4"})
         video_url = supabase.storage.from_("videos").get_public_url(f"stories/{out_file}")
 
-        tracker.update(percent=97, stage="انتشار خودکار در اینستاگرام از طریق Make.com...")
+        tracker.update(
+            percent=98,
+            stage="ارسال ویدیو و کپشن به Make.com برای انتشار در اینستاگرام...",
+            done_note="ویدیوی نهایی در Supabase آپلود شد",
+        )
         pub_url = (page.get("make_publish_url") or (DEFAULT_MAKE_PUBLISH_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
         pub_status = "⚠️ وب‌هوک Make ثبت نشده بود"
         if pub_url.startswith("http"):
@@ -1204,6 +1382,11 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             r.raise_for_status()
             pub_status = "✅ در اینستاگرام منتشر شد"
 
+        tracker.update(
+            percent=99,
+            stage="ثبت گزارش در دیتابیس و ارسال نسخه ویدیو در تلگرام...",
+            done_note=f"وضعیت انتشار: {pub_status}",
+        )
         clean_script = " ".join([s.get("subtitle", "") for s in scenes]) + f" | {surah_label}: {finale_narration_sub}"
         supabase.table("story_jobs").update({"video_url": video_url, "caption": full_caption, "status": "completed"}).eq("id", job_id).execute()
         supabase.table("posts").insert({
@@ -1240,6 +1423,8 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
 def run_quran_page(page, tracker):
     scene_count = int(page.get("scene_count", 4))
     style_desc = STYLE_PROMPTS.get(page.get("visual_style", "cinematic_gold"), STYLE_PROMPTS["cinematic_gold"])
+    tracker.update(percent=10, stage="بررسی موضوع و تاریخچه پست‌های قبلی...", done_note="تنظیمات پیج بررسی شد")
+
     custom_topic = (page.get("custom_topic") or "").strip()
     if custom_topic == "__CANCEL__":
         supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
@@ -1262,24 +1447,40 @@ def run_quran_page(page, tracker):
       "caption": "کپشن کامل اینستاگرام", "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
     }}
     """
-    data = call_gemini_with_fallback(prompt, tracker, stage_base_percent=18, json_mode=True)
+    data = call_gemini_with_fallback(
+        prompt,
+        tracker,
+        stage_base_percent=16,
+        json_mode=True,
+        stage_label="انتخاب آیه و نگارش سناریوی قرآنی",
+    )
     data["image_prompts"] = data["image_prompts"][:scene_count]
-    tracker.update(percent=30, topic=data["topic"], stage="دریافت صوت تلاوت قرآن...")
+    tracker.update(
+        percent=30,
+        topic=data["topic"],
+        stage=f"دریافت صوت تلاوت قرآن ({data['surah_ayah_label']})...",
+        done_note="آیه و سناریوی قرآنی آماده شد",
+    )
 
-    ayah_path, verified_ar, _ = fetch_quran_recitation(
-        data["surah_number"], data["ayah_number"], data["arabic_text"], prefix="quran_ayah"
+    ayah_path, verified_ar, rec_source = fetch_quran_recitation(
+        data["surah_number"], data["ayah_number"], data["arabic_text"], prefix="quran_ayah", tracker=tracker
     )
     data["arabic_text"] = verified_ar
 
-    tracker.update(percent=40, stage="تولید صدای نریشن فارسی...")
+    tracker.update(
+        percent=40,
+        stage="تولید صدای نریشن فارسی...",
+        done_note=f"صوت تلاوت دریافت شد ({rec_source})",
+    )
     nar_tts = data.get("narration_vocalized") or data.get("narration_clean", "")
     nar_clean = _clean_persian_display(data.get("narration_clean") or nar_tts)
-    generate_voice_smart(nar_tts, page.get("voice_id", "fa-IR-FaridNeural"), "voice.mp3", style="tafsir")
+    generate_voice_smart(nar_tts, page.get("voice_id", "fa-IR-FaridNeural"), "voice.mp3", style="tafsir", tracker=tracker)
 
     img_paths = []
     headers = {"x-auth": TG_BOT_TOKEN, "Content-Type": "application/json"}
+    tracker.update(percent=46, stage="شروع تصویرسازی صحنه‌ها...", done_note="صدای نریشن فارسی تولید شد")
     for i, p in enumerate(data["image_prompts"]):
-        tracker.update(percent=48 + int((i / scene_count) * 28), stage=f"تصویرسازی صحنه {i + 1} از {scene_count}...")
+        tracker.update(percent=48 + int((i / scene_count) * 28), stage=f"تصویرسازی صحنه {i + 1} از {scene_count} با Cloudflare AI...")
         r = requests.post(WORKER_IMAGE_URL, headers=headers, json={"prompt": p}, timeout=90)
         r.raise_for_status()
         im = ImageOps.fit(Image.open(io.BytesIO(r.content)).convert("RGB"), (720, 1280), Image.Resampling.LANCZOS)
@@ -1287,7 +1488,11 @@ def run_quran_page(page, tracker):
         im.save(path, "JPEG", quality=95)
         img_paths.append(path)
 
-    tracker.update(percent=78, stage="تدوین نهایی ریلز قرآنی...")
+    tracker.update(
+        percent=78,
+        stage="ترکیب صدا، کارت آیه و تصاویر ریلز قرآنی...",
+        done_note=f"تصویرسازی {scene_count} صحنه کامل شد",
+    )
     nar_audio = AudioFileClip("voice.mp3")
     segs, rec_dur = [], 0.0
     if ayah_path:
@@ -1316,14 +1521,21 @@ def run_quran_page(page, tracker):
         layers.append(ImageClip(ov).set_start(0).set_duration(total_dur))
 
     out_file = f"reel_{int(time.time())}.mp4"
-    CompositeVideoClip(layers, size=(720, 1280)).set_audio(final_audio).write_videofile(out_file, fps=24, codec="libx264", audio_codec="aac", logger=None)
+    tracker.update(percent=80, stage="رندر نهایی فایل ویدیو MP4 (0%)...")
+    CompositeVideoClip(layers, size=(720, 1280)).set_audio(final_audio).write_videofile(
+        out_file,
+        fps=24,
+        codec="libx264",
+        audio_codec="aac",
+        logger=make_render_logger(tracker, start_pct=80, end_pct=87),
+    )
 
-    tracker.update(percent=88, stage="آپلود ویدیو در Supabase...")
+    tracker.update(percent=89, stage="آپلود ویدیو در فضای ابری Supabase...", done_note="رندر نهایی MP4 کامل شد")
     with open(out_file, "rb") as f:
         supabase.storage.from_("videos").upload(out_file, f, {"content-type": "video/mp4"})
     video_url = supabase.storage.from_("videos").get_public_url(out_file)
 
-    tracker.update(percent=95, stage="انتشار در اینستاگرام...")
+    tracker.update(percent=95, stage="انتشار در اینستاگرام از طریق Make.com...", done_note="ویدیو در Supabase آپلود شد")
     full_caption = f"{data['caption']}\n\n{page.get('extra_hashtags', '')}".strip()
     pub_url = (page.get("make_publish_url") or (DEFAULT_MAKE_PUBLISH_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
     if pub_url.startswith("http"):
@@ -1339,6 +1551,7 @@ def run_quran_page(page, tracker):
         f"✅ <b>ریلز جدید در {html.escape(page['handle'])} منتشر شد!</b>\n"
         "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
         f"📌 <b>موضوع:</b> {html.escape(data['topic'])}\n"
+        f"🔊 <b>تلاوت قرآن:</b> {html.escape(rec_source)}\n"
         f"📝 <b>نریشن:</b> <i>«{html.escape(nar_clean)}»</i>"
     )
     tracker.complete(summary, video_url=video_url)
@@ -1359,7 +1572,7 @@ def main():
         engine = STORY_ENGINE or job.get("engine_mode") or "assemble"
         tracker = LiveProgressTracker(page["id"], page["handle"], recipients, job_id=job["id"])
         tracker.topic = job.get("topic", "")
-        tracker.start(stage="دریافت سکانس‌ها و شروع تدوین سینمایی...", percent=82 if engine == "assemble" else 30)
+        tracker.start(stage="بازیابی پروژه و شروع تدوین سینمایی...", percent=80 if engine == "assemble" else 30)
         try:
             run_story_page(page, tracker, existing_job=job, engine=engine)
         except Exception as e:
