@@ -53,6 +53,9 @@ TARGET_PAGE_ID = os.environ.get("TARGET_PAGE_ID", "").strip()
 TARGET_JOB_ID = os.environ.get("TARGET_JOB_ID", "").strip()
 STORY_ENGINE = (os.environ.get("STORY_ENGINE") or "flow").strip().lower()
 
+# بازه به‌روزرسانی خودکار تحلیل پیج (به ساعت)؛ برای تحلیل زنده در هر بار کلیک، این عدد را 0 بگذارید
+ANALYTICS_REFRESH_HOURS = 24
+
 WORKER_IMAGE_URL = "https://ayenegar-panel.jacklony208080.workers.dev/api/image"
 
 BROWSER_HEADERS = {
@@ -64,7 +67,6 @@ BROWSER_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
-# تعداد دقیق آیات هر ۱۱۴ سوره قرآن کریم (مجموع ۶۲۳۶ آیه) برای اعتبارسنجی و محاسبه شماره جهانی آیه
 SURAH_AYAH_COUNTS = [
     7, 286, 200, 176, 120, 165, 206, 75, 129, 109,
     123, 111, 43, 52, 99, 128, 111, 110, 98, 135,
@@ -261,13 +263,21 @@ class LiveProgressTracker:
         self.last_text = text
         self._edit_all(text, reply_markup=self._cancel_kb(), force=force)
 
-    def handoff_to_local_flow(self, job_id):
-        self._add_done("سناریوی ۶ سکانسی و آیه مرتبط تولید و ذخیره شد")
+    def handoff_to_local_flow(self, job_id, story_poll=None):
+        self._add_done("سناریوی ۶ سکانسی (با اعمال تحلیل رشد) ذخیره شد")
+        poll_block = ""
+        if isinstance(story_poll, dict) and story_poll.get("question"):
+            opts = story_poll.get("options") or []
+            opt_line = f"\n   گزینه‌ها: {' | '.join(opts[:2])}" if opts else ""
+            poll_block = (
+                f"\n\n💡 <b>پیشنهاد استوری پیش‌تولید (قبل از انتشار پست بگذارید):</b>\n"
+                f"❓ {html.escape(str(story_poll['question']))}{html.escape(opt_line)}"
+            )
         text = (
             f"📝 <b>سناریوی ۶ سکانسی «{html.escape(self.topic)}» آماده شد!</b>\n"
             f"🟩🟩🟩⬜⬜⬜⬜⬜⬜⬜ <b>30%</b>\n\n"
             "🖥 سفارش به صف <b>ایجنت محلی Google Flow</b> روی سیستم شما ارسال شد.\n"
-            "اگر فایل <code>start_flow_agent.bat</code> باز است، تا چند ثانیه دیگر رندر خودکار شروع می‌شود."
+            f"اگر فایل <code>start_flow_agent.bat</code> باز است، تا چند ثانیه دیگر رندر خودکار شروع می‌شود.{poll_block}"
         )
         kb = {
             "inline_keyboard": [
@@ -380,7 +390,7 @@ def call_gemini_with_fallback(prompt, tracker=None, stage_base_percent=15, json_
                         if attempt == 0
                         else f"{stage_label} با {model_name} (تلاش {attempt + 1})..."
                     )
-                    pct = min(stage_base_percent + 10, stage_base_percent + idx)
+                    pct = min(stage_base_percent + 8, stage_base_percent + idx)
                     tracker.update(percent=pct, stage=label)
                 res = client.models.generate_content(model=model_name, contents=prompt, config=cfg)
                 parsed = _parse_json_response(res.text) if json_mode else (res.text or "").strip()
@@ -436,34 +446,155 @@ def is_page_owner_active(page):
     return datetime.fromisoformat(exp.replace("Z", "+00:00")) > datetime.now(timezone.utc)
 
 
-def run_daily_analytics_for_page(page, recipients):
+# ================= سیستم تحلیلگر هوشمند ۲۴ ساعته متصل به پرامپت تولید =================
+
+def _analytics_age_hours(page):
+    raw = (page.get("last_analyzed_at") or "").strip()
+    if not raw:
+        return 9999.0
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 3600.0)
+    except Exception:
+        return 9999.0
+
+
+def ensure_fresh_analytics(page, recipients, tracker=None, force=False, max_age_hours=ANALYTICS_REFRESH_HOURS, notify_telegram=True):
+    """
+    بررسی تازگی تحلیل رشد پیج:
+    - اگر بیش از max_age_hours گذشته باشد (یا force=True باشد)، آمار زنده Make.com را می‌گیرد،
+      تحلیل عملیاتی جدید می‌سازد، در Supabase ذخیره می‌کند و در تلگرام گزارش می‌دهد.
+    - در هر دو حالت، متن آخرین تحلیل را برمی‌گرداند تا مستقیماً به پرامپت اصلی Gemini تزریق شود.
+    """
+    existing_report = (page.get("last_analytics_report") or "").strip()
+    age_h = _analytics_age_hours(page)
+    needs_refresh = force or (not existing_report) or (max_age_hours <= 0) or (age_h >= max_age_hours)
+
+    if not needs_refresh:
+        print(f"Using fresh analytics for {page['handle']} (age={age_h:.1f}h < {max_age_hours}h)", flush=True)
+        if tracker:
+            tracker.update(
+                percent=11,
+                stage="تزریق آخرین تحلیل ۲۴ ساعته پیج به پرامپت سناریونویسی...",
+                done_note=f"آخرین تحلیل رشد پیج ({age_h:.0f} ساعت پیش) بارگذاری شد",
+            )
+        return existing_report
+
+    if tracker:
+        tracker.update(percent=8, stage="دریافت آمار زنده پیج از Make.com و تحلیل عملکرد ۲۴ ساعته...")
+
     anl_url = (page.get("make_analytics_url") or (DEFAULT_MAKE_ANALYTICS_URL if page["handle"] == "@ayenegar.ai" else "")).strip()
-    live_stats = "وب‌هوک آمار Make ثبت نشده است."
+    live_stats = "وب‌هوک آمار Make ثبت نشده یا پاسخی برنگرداند."
     if anl_url.startswith("http"):
         try:
             r = requests.get(anl_url, timeout=25)
             if r.ok and r.text.strip():
-                live_stats = r.text.strip()
-        except Exception:
-            pass
-    posts_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(10).execute()
-    topics = "\n".join([f"- {r['topic']}" for r in (posts_res.data or []) if r.get("topic")]) or "ندارد"
+                live_stats = r.text.strip()[:4000]
+        except Exception as e:
+            print(f"Make analytics fetch warning: {e}", flush=True)
+
+    posts_res = (
+        supabase.table("posts")
+        .select("topic, caption, created_at")
+        .eq("page_id", page["id"])
+        .order("created_at", desc=True)
+        .limit(12)
+        .execute()
+    )
+    posts_lines = []
+    for row in (posts_res.data or []):
+        t = (row.get("topic") or "").strip()
+        c = (row.get("caption") or "").strip().replace("\n", " ")[:120]
+        if t:
+            posts_lines.append(f"- موضوع: {t} | بخشی از کپشن: {c}")
+    topics_block = "\n".join(posts_lines) or "پستی ثبت نشده است."
+
+    prev_note = f"\nآخرین تحلیل قبلی (برای مقایسه روند پیشرفت):\n{existing_report[:900]}" if existing_report else ""
+
     prompt = f"""
-    تو تحلیلگر رشد اینستاگرام هستی. یک گزارش تحلیل روزانه کوتاه و کاربردی (حداکثر ۱۵۰۰ کاراکتر، بدون # یا *) برای پیج «{page['handle']}» بنویس:
-    آمار تعامل Make.com: {live_stats}
-    آخرین پست‌ها: {topics}
+    تو استراتژیست ارشد رشد اینستاگرام برای پیج «{page['handle']}» هستی.
+    داده‌های زیر را تحلیل کن و یک گزارش تمیز، دقیق و عملیاتی به فارسی (حداکثر ۱۷۰۰ کاراکتر، بدون علامت # یا *) بنویس.
+
+    آمار زنده تعامل از Make.com:
+    {live_stats}
+
+    آخرین پست‌های منتشرشده در پیج:
+    {topics_block}
+    {prev_note}
+
+    گزارش حتماً این ۴ بخش مشخص را داشته باشد:
+    ۱. وضعیت عملکرد محتوایی (مقایسه دقیق پست‌های پربازده و کم‌بازده و علت تفاوت آن‌ها)
+    ۲. تحلیل تعامل و کامنت‌ها (چرا مخاطب کامنت گذاشته یا نگذاشته است)
+    ۳. دستورالعمل‌های اجباری برای ویدیوی بعدی (این بخش مستقیماً به پرامپت هوش مصنوعی تولید محتوا داده می‌شود، پس دقیق و صریح بنویس: چه تم موضوعی بسازد، قلاب ۳ ثانیه اول چطور باشد، از چه الگویی دوری کند، و چه مدل سوال کوتاه و ملموسی در پایان کپشن بپرسد)
+    ۴. پیشنهاد استوری پیش‌تولید (چطور قبل از پست، مخاطب را در استوری درگیر کنیم)
     """
+
     try:
-        report = call_gemini_with_fallback(prompt, tracker=None, json_mode=False)
+        report = call_gemini_with_fallback(
+            prompt,
+            tracker=tracker,
+            stage_base_percent=9,
+            json_mode=False,
+            stage_label="تحلیل هوشمند آمار پیج",
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
         supabase.table("pages").update({
             "last_analytics_report": report,
-            "last_analyzed_at": datetime.now(timezone.utc).isoformat(),
+            "last_analyzed_at": now_iso,
         }).eq("id", page["id"]).execute()
-        msg = f"📊 <b>گزارش تحلیل روزانه پیج {html.escape(page['handle'])}</b>\n\n{html.escape(report[:3200])}"
-        for cid in recipients:
-            requests.post(f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TG_BOT_TOKEN}/sendMessage", json={"chat_id": cid, "text": msg, "parse_mode": "HTML"}, timeout=15)
-    except Exception:
-        pass
+        page["last_analytics_report"] = report
+        page["last_analyzed_at"] = now_iso
+
+        if notify_telegram:
+            msg = f"📊 <b>گزارش تحلیل ۲۴ ساعته پیج {html.escape(page['handle'])}</b>\n<i>(به‌طور خودکار روی پرامپت ساخت محتوا اعمال شد)</i>\n\n{html.escape(report[:3200])}"
+            for cid in recipients:
+                try:
+                    requests.post(
+                        f"[https://api.telegram.org/bot](https://api.telegram.org/bot){TG_BOT_TOKEN}/sendMessage",
+                        json={"chat_id": cid, "text": msg, "parse_mode": "HTML"},
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+
+        if tracker:
+            tracker.update(
+                percent=12,
+                stage="تزریق نتایج تحلیل جدید به پرامپت سناریونویسی...",
+                done_note="تحلیل زنده ۲۴ ساعته پیج انجام و ذخیره شد",
+            )
+        return report
+    except Exception as e:
+        print(f"Analytics refresh error (using cached report): {e}", flush=True)
+        if tracker:
+            tracker.update(
+                retry_note=f"خطا در به‌روزرسانی تحلیل زنده ({str(e)[:80]})؛ ادامه با آخرین تحلیل ذخیره‌شده..."
+            )
+        return existing_report
+
+
+def build_analytics_prompt_block(analytics_report, has_custom_topic=False):
+    """تبدیل گزارش تحلیل پیج به دستورالعمل اجباری داخل پرامپت اصلی Gemini"""
+    clean_rep = (analytics_report or "").strip()
+    if not clean_rep:
+        return ""
+    topic_note = (
+        "کاربر موضوع سفارشی داده، پس موضوع اصلی را حفظ کن ولی زاویه روایت، قلاب ۳ ثانیه اول و کپشن را دقیقاً مطابق این تحلیل بساز."
+        if has_custom_topic
+        else "موضوع داستان/آیه را حتماً هم‌راستا با تم‌های برنده ذکرشده در تحلیل انتخاب کن و از الگوهای کم‌بازده دوری کن."
+    )
+    return f"""
+    ==================== تحلیل واقعی رشد پیج (اجباری برای اعمال در این ویدیو) ====================
+    {clean_rep[:2200]}
+    =============================================================================================
+    الزامات قطعی بر اساس تحلیل بالا:
+    - {topic_note}
+    - قلاب ۳ ثانیه اول (سکانس ۱): مقدمه کند و کلیشه‌ای ممنوع! در سکانس ۱ با یک تصویر کنتراست‌دار و یک جمله کوتاه و تکان‌دهنده ذهن مخاطب را قفل کن.
+    - کامنت‌گیری واقعی در کپشن (CTA): از سوالات طولانی و فلسفی دوری کن. پایان کپشن دقیقاً یک سوال کوتاه، صمیمی، شخصی و ملموس بپرس که مخاطب ظرف ۲ ثانیه میل به پاسخگویی در کامنت داشته باشد (مثل خاطره شخصی یا انتخاب کوتاه).
+    - در فیلد "story_poll" یک ایده نظرسنجی استوری پیش‌تولید (یک سوال کنجکاوکننده + ۲ گزینه کوتاه) برای گرم کردن مخاطب قبل از انتشار همین پست بنویس.
+    """
 
 
 # ================= موتور تایپوگرافی دقیق فارسی و عربی =================
@@ -592,7 +723,6 @@ def _split_subtitle_beats(text, max_words=8):
 # ================= پردازش صوتی استاندارد WAV برای سینک ۱۰۰٪ بدون دریفت =================
 
 def _prepare_audio_wav(in_path, out_wav, trim_silence=True, polish=True):
-    """تبدیل قطعی هر فایل صوتی به WAV استریو 44100Hz + حذف سکوت ابتدا/انتها برای سینک میلی‌ثانیه‌ای"""
     filters = []
     if trim_silence:
         filters.append("silenceremove=start_periods=1:start_duration=0.05:start_threshold=-45dB")
@@ -604,7 +734,6 @@ def _prepare_audio_wav(in_path, out_wav, trim_silence=True, polish=True):
         filters.append("acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120")
         filters.append("loudnorm=I=-16:TP=-1.5:LRA=11")
 
-    # 44100Hz * 2ch * 2bytes = 176,400 bytes/sec -> حداقل 44,000 بایت (~0.25 ثانیه صدای واقعی)
     if filters:
         cmd = [
             "ffmpeg", "-y", "-i", in_path,
@@ -617,7 +746,6 @@ def _prepare_audio_wav(in_path, out_wav, trim_silence=True, polish=True):
             return True
         print(f"ffmpeg polished pass fallback: {(res.stderr or '')[-160:]}", flush=True)
 
-    # پشتیبان ساده و قطعی بدون فیلتر تا هیچ فایل صوتی سالمی رد نشود
     cmd_simple = [
         "ffmpeg", "-y", "-i", in_path,
         "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le",
@@ -781,18 +909,14 @@ def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_a
     out_wav = f"{prefix}.wav"
 
     direct_candidates = [
-        # ۱) CDN رسمی Quran.com (مستقیم، بدون API، فوق‌سریع روی GitHub Actions)
         ("QuranCDN (Alafasy)", f"[https://audio.qurancdn.com/Alafasy/mp3/](https://audio.qurancdn.com/Alafasy/mp3/){s_num:03d}{a_num:03d}.mp3"),
         ("QuranCDN (Minshawi)", f"[https://audio.qurancdn.com/Minshawi/Murattal/mp3/](https://audio.qurancdn.com/Minshawi/Murattal/mp3/){s_num:03d}{a_num:03d}.mp3"),
         ("QuranCDN (AbdulBaset)", f"[https://audio.qurancdn.com/AbdulBaset/Murattal/mp3/](https://audio.qurancdn.com/AbdulBaset/Murattal/mp3/){s_num:03d}{a_num:03d}.mp3"),
-        # ۲) CDN رسمی Islamic Network / AlQuran.cloud (با شماره جهانی آیه 1..6236)
         ("IslamicNetwork (Alafasy 128k)", f"[https://cdn.islamic.network/quran/audio/128/ar.alafasy/](https://cdn.islamic.network/quran/audio/128/ar.alafasy/){global_num}.mp3"),
         ("IslamicNetwork (Alafasy 64k)", f"[https://cdn.islamic.network/quran/audio/64/ar.alafasy/](https://cdn.islamic.network/quran/audio/64/ar.alafasy/){global_num}.mp3"),
         ("IslamicNetwork (Husary)", f"[https://cdn.islamic.network/quran/audio/128/ar.husary/](https://cdn.islamic.network/quran/audio/128/ar.husary/){global_num}.mp3"),
-        # ۳) سرور مستقیم EveryAyah با هدر مرورگر استاندارد
         ("EveryAyah (Alafasy)", f"[https://everyayah.com/data/Alafasy_128kbps/](https://everyayah.com/data/Alafasy_128kbps/){s_num:03d}{a_num:03d}.mp3"),
         ("EveryAyah (Husary)", f"[https://everyayah.com/data/Husary_128kbps/](https://everyayah.com/data/Husary_128kbps/){s_num:03d}{a_num:03d}.mp3"),
-        # ۴) سرورهای جایگزین Quran Foundation
         ("QuranFoundation (Alafasy)", f"[https://verses.quran.foundation/Alafasy/mp3/](https://verses.quran.foundation/Alafasy/mp3/){s_num:03d}{a_num:03d}.mp3"),
         ("Verses.Quran.com (Alafasy)", f"[https://verses.quran.com/Alafasy/mp3/](https://verses.quran.com/Alafasy/mp3/){s_num:03d}{a_num:03d}.mp3"),
     ]
@@ -811,7 +935,6 @@ def fetch_quran_recitation(surah_num, ayah_num, fallback_arabic, prefix="story_a
             if tracker:
                 tracker.update(retry_note=f"خطا در {label}؛ تست منبع بعدی...")
 
-    # ۵) پشتیبان نهایی API AlQuran.cloud
     for edition in ("ar.alafasy", "ar.husary"):
         try:
             r = requests.get(
@@ -1082,9 +1205,9 @@ def _render_scene_cloudflare_fallback(prompt, out_mp4, duration):
     CompositeVideoClip([clip], size=(720, 1280)).write_videofile(out_mp4, fps=24, codec="libx264", audio=False, logger=None)
 
 
-# ================= بخش A: پیج داستانی ۶ سکانسی + تلاوت سینک‌شده + ترجمه و تفسیر صوتی =================
+# ================= بخش A: پیج داستانی ۶ سکانسی + تحلیل هوشمند + تلاوت سینک‌شده =================
 
-def run_story_page(page, tracker, existing_job=None, engine="flow"):
+def run_story_page(page, tracker, existing_job=None, engine="flow", analytics_report=""):
     voice_id = page.get("voice_id", "fa-IR-FaridNeural")
 
     if existing_job:
@@ -1094,10 +1217,14 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         scenes = existing_job["scenes"][:6]
         full_caption = existing_job.get("caption", "")
         completed_urls = list(existing_job.get("completed_scene_urls") or [])
+        story_poll = scenes[0].get("story_poll") if (scenes and isinstance(scenes[0], dict)) else None
         tracker.job_id = job_id
         tracker.topic = topic
     else:
-        tracker.update(percent=10, stage="بررسی موضوع و تاریخچه داستان‌های قبلی پیج...", done_note="تنظیمات پیج بررسی شد")
+        analytics_text = analytics_report or ensure_fresh_analytics(
+            page, tracker.chat_ids, tracker=tracker, force=False, max_age_hours=ANALYTICS_REFRESH_HOURS
+        )
+        tracker.update(percent=13, stage="بررسی موضوع و تاریخچه داستان‌های قبلی پیج...")
         custom_topic = (page.get("custom_topic") or "").strip()
         if custom_topic == "__CANCEL__":
             supabase.table("pages").update({"custom_topic": ""}).eq("id", page["id"]).execute()
@@ -1110,23 +1237,32 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         topic_rule = (
             f"موضوع دقیق داستان: «{custom_topic}»"
             if custom_topic
-            else f"یک ایده داستان کوتاه، رازآلود، انسانی و بسیار تاثیرگذار بنویس که در این لیست نباشد: {past_topics}"
+            else f"یک ایده داستان کوتاه، عمیق، انسانی و بسیار تاثیرگذار بنویس که در این لیست نباشد: {past_topics}"
         )
+        analytics_block = build_analytics_prompt_block(analytics_text, has_custom_topic=bool(custom_topic))
 
         prompt = f"""
         تو کارگردان فیلم‌های کوتاه سینمایی و معنوی اینستاگرام برای پیج «{page['handle']}» هستی.
         {topic_rule}
+        {analytics_block}
+
         قوانین خروجی:
         1. یک "visual_anchor" به انگلیسی بنویس که ظاهر دقیق شخصیت اصلی و سبک فیلم‌برداری ({STYLE_PROMPTS.get(page.get('visual_style'), STYLE_PROMPTS['noir_thriller'])}) را قفل کند.
-        2. دقیقاً ۶ سکانس بساز. در "video_prompt" حرکت دوربین و صحنه را به انگلیسی بنویس (بدون متن).
+        2. دقیقاً ۶ سکانس بساز. سکانس ۱ باید قلاب ۳ ثانیه اول (بصری و کلامی شوکه‌کننده/درگیرکننده) باشد. در "video_prompt" حرکت دوربین و صحنه را به انگلیسی بنویس (بدون متن).
         3. در "narration_vocalized" متن گویندگی هر سکانس را به فارسی روان و تاثیرگذار (۱۰ تا ۱۴ کلمه) با اعراب‌گذاری دقیق بنویس و در "subtitle" همان جمله را بدون اعراب و با نیم‌فاصله استاندارد بنویس.
         4. در "quran_connection" یک آیه دقیق، کوتاه (حداکثر ۱۸ کلمه عربی) و کاملاً مرتبط با پیام این داستان از قرآن کریم، همراه با شماره صحیح انگلیسی سوره و آیه مطابق مصحف عثمانی، ترجمه روان و تفسیر کوتاه پیونددهنده داستان به آیه (۱۶ تا ۲۴ کلمه) قرار بده.
+        5. در "caption" یک کپشن صمیمی و کوتاه بنویس که با یک سوال ساده، شخصی و ملموس برای گرفتن کامنت (مطابق تحلیل پیج) تمام شود.
+        6. در "story_poll" یک نظرسنجی استوری ۲گزینه‌ای برای پیش‌تولید قبل از انتشار این پست پیشنهاد بده.
 
         فرمت دقیق JSON:
         {{
           "topic": "عنوان جذاب داستان (بدون اعراب)",
           "visual_anchor": "English character and camera lock description",
-          "caption": "کپشن آماده اینستاگرام با سوال درگیرکننده",
+          "caption": "کپشن آماده اینستاگرام با سوال کوتاه، صمیمی و کامنت‌گیر",
+          "story_poll": {{
+            "question": "سوال کوتاه و جذاب برای استوری پیش‌تولید",
+            "options": ["گزینه ۱", "گزینه ۲"]
+          }},
           "quran_connection": {{
             "surah_number": 13,
             "ayah_number": 28,
@@ -1149,15 +1285,19 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         data = call_gemini_with_fallback(
             prompt,
             tracker,
-            stage_base_percent=14,
+            stage_base_percent=15,
             json_mode=True,
-            stage_label="نگارش سناریوی ۶ سکانسی و انتخاب آیه مرتبط",
+            stage_label="نگارش سناریوی ۶ سکانسی با اعمال تحلیل پیج",
         )
         topic = _clean_persian_display(data["topic"])
         anchor = data.get("visual_anchor", "")
         scenes = data["scenes"][:6]
-        if scenes and data.get("quran_connection"):
-            scenes[0]["quran_connection"] = data["quran_connection"]
+        story_poll = data.get("story_poll")
+        if scenes and isinstance(scenes[0], dict):
+            if data.get("quran_connection"):
+                scenes[0]["quran_connection"] = data["quran_connection"]
+            if story_poll:
+                scenes[0]["story_poll"] = story_poll
         full_caption = f"{data.get('caption', '')}\n\n{page.get('extra_hashtags', '')}".strip()
         completed_urls = []
 
@@ -1165,7 +1305,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             percent=27,
             topic=topic,
             stage="ثبت سناریو و پرامپت‌ها در دیتابیس Supabase...",
-            done_note="سناریو و آیه مرتبط آماده شد",
+            done_note="سناریو، قلاب سکانس ۱ و آیه مرتبط بر اساس تحلیل پیج آماده شد",
         )
         initial_status = "waiting_local_flow" if engine == "flow" else "processing_cf"
         inserted = supabase.table("story_jobs").insert({
@@ -1183,14 +1323,13 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
 
     if engine == "flow" and len(completed_urls) < len(scenes):
         supabase.table("story_jobs").update({"status": "waiting_local_flow", "engine_mode": "flow"}).eq("id", job_id).execute()
-        tracker.handoff_to_local_flow(job_id)
+        tracker.handoff_to_local_flow(job_id, story_poll=story_poll)
         return
 
     try:
         total_scenes = len(scenes)
         local_raw_files = {}
 
-        # ۱) دانلود تک‌تک سکانس‌های ساخته‌شده از فضای ابری
         if completed_urls:
             dl_list = completed_urls[:total_scenes]
             tracker.update(
@@ -1227,7 +1366,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         if len(local_raw_files) < total_scenes:
             raise RuntimeError(f"تعداد سکانس‌های دریافت‌شده ({len(local_raw_files)}) کمتر از {total_scenes} است.")
 
-        # ۲) استخراج آیه مرتبط + دانلود قطعی تلاوت WAV از ۵ منبع مستقل
         tracker.update(percent=84, stage="استخراج آیه مرتبط و ترجمه فارسی...")
         q_conn = get_or_generate_quran_connection(topic, scenes, tracker)
         surah_label = _clean_persian_display(q_conn.get("surah_ayah_label") or "آیه مرتبط قرآن کریم")
@@ -1254,7 +1392,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             done_note=f"تلاوت قرآن: {rec_source}",
         )
 
-        # ۳) ساخت تایم‌لاین تصویری و صوتی مستقل برای سینک میلی‌ثانیه‌ای (بدون همپوشانی صدا)
         vignette_arr = create_vignette_gradient_overlay(720, 1280)
         visual_segments = []
         audio_tracks = []
@@ -1289,10 +1426,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             target_dur = max(3.4, lead_in + v_aud.duration + tail_pad)
             seg_start = timeline_cursor
             audio_tracks.append(v_aud.set_start(seg_start + lead_in))
-            print(
-                f"Scene {idx + 1}/{total_scenes}: start={seg_start:.2f}s, voice_at={seg_start + lead_in:.2f}s, voice={v_aud.duration:.2f}s, clip={target_dur:.2f}s",
-                flush=True,
-            )
 
             tracker.update(
                 percent=sc_pct,
@@ -1333,7 +1466,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
                 done_note=f"سکانس {idx + 1} از {total_scenes} تدوین شد ({target_dur:.1f} ثانیه)",
             )
 
-        # ۴) بخش پایانی اول: کارت سوره و آیه + تلاوت عربی کاملاً سینک‌شده
         tracker.update(percent=91, stage=f"طراحی کارت آیه و سینک تلاوت ({surah_label})...")
         bg_indices = [total_scenes - 1, max(0, total_scenes - 2)]
         rec_start = timeline_cursor
@@ -1345,10 +1477,8 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
                 ay_aud = ay_aud.subclip(0, 24).audio_fadeout(1.2)
             rec_dur = max(4.5, rec_lead_in + ay_aud.duration + 0.70)
             audio_tracks.append(ay_aud.set_start(rec_start + rec_lead_in))
-            print(f"Finale 1 (Quran recitation): start={rec_start:.2f}s, audio_at={rec_start + rec_lead_in:.2f}s, dur={ay_aud.duration:.2f}s", flush=True)
         else:
             rec_dur = 5.5
-            print(f"Finale 1 (Quran card only): start={rec_start:.2f}s, dur={rec_dur:.2f}s", flush=True)
 
         bg_rec = match_clip_duration(
             fit_clip_9_16(VideoFileClip(local_raw_files[bg_indices[0]]).without_audio(), 720, 1280).fx(vfx.colorx, 0.38),
@@ -1362,7 +1492,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         visual_segments.append(rec_comp)
         timeline_cursor += (rec_dur - crossfade_sec)
 
-        # ۵) بخش پایانی دوم: روایت صوتی ترجمه فارسی آیه + تفسیر کوتاه (کاملاً سینک با زیرنویس)
         spoken_parts, sub_parts = [], []
         if persian_trans:
             spoken_parts.append(f"خداوند در {surah_label} می‌فرماید: {persian_trans}.")
@@ -1395,7 +1524,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             taf_lead_in = 0.40
             taf_dur = max(4.2, taf_lead_in + taf_aud.duration + 0.90)
             audio_tracks.append(taf_aud.set_start(taf_start + taf_lead_in))
-            print(f"Finale 2 (Translation + Tafsir): start={taf_start:.2f}s, voice_at={taf_start + taf_lead_in:.2f}s, dur={taf_aud.duration:.2f}s", flush=True)
 
             tracker.update(percent=93, stage="تدوین و سینک زیرنویس ترجمه فارسی و تفسیر...")
             bg_taf = match_clip_duration(
@@ -1430,7 +1558,6 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
                 done_note=f"بخش تلاوت و کارت آیه سینک شد ({rec_dur:.1f} ثانیه)",
             )
 
-        # ۶) میکس مستر صوتی واحد + رندر نهایی MP4
         final_timeline = concatenate_videoclips(visual_segments, padding=-crossfade_sec, method="compose")
         amb = make_cinematic_pad(final_timeline.duration, volume=0.013)
         master_audio = CompositeAudioClip(audio_tracks + [amb]).set_duration(final_timeline.duration)
@@ -1490,6 +1617,12 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             "status": "published",
         }).execute()
 
+        poll_summary = ""
+        if isinstance(story_poll, dict) and story_poll.get("question"):
+            opts = story_poll.get("options") or []
+            opt_line = f" ({' / '.join(opts[:2])})" if opts else ""
+            poll_summary = f"\n💡 <b>استوری نظرسنجی پیشنهادی:</b> {html.escape(str(story_poll['question']))}{html.escape(opt_line)}"
+
         voice_label = "Gemini 2.5 TTS" if tts_engine_used == "gemini_tts" else "Edge-TTS (بهینه‌شده)"
         summary = (
             f"✅ <b>ویدیوی داستانی ۶ سکانسی + آیه مرتبط در {html.escape(page['handle'])} آماده شد!</b>\n"
@@ -1498,7 +1631,7 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
             f"📖 <b>آیه مرتبط:</b> {html.escape(surah_label)}\n"
             f"🔊 <b>تلاوت قرآن:</b> {html.escape(rec_source)}\n"
             f"🎙 <b>موتور صدا:</b> {voice_label}\n"
-            f"📡 <b>وضعیت انتشار:</b> {pub_status}"
+            f"📡 <b>وضعیت انتشار:</b> {pub_status}{poll_summary}"
         )
         tracker.complete(summary, video_url=video_url, video_file_path=out_file)
 
@@ -1510,12 +1643,15 @@ def run_story_page(page, tracker, existing_job=None, engine="flow"):
         raise
 
 
-# ================= بخش B: پیج‌های قرآنی =================
+# ================= بخش B: پیج‌های قرآنی + اعمال تحلیل رشد =================
 
-def run_quran_page(page, tracker):
+def run_quran_page(page, tracker, analytics_report=""):
     scene_count = int(page.get("scene_count", 4))
     style_desc = STYLE_PROMPTS.get(page.get("visual_style", "cinematic_gold"), STYLE_PROMPTS["cinematic_gold"])
-    tracker.update(percent=10, stage="بررسی موضوع و تاریخچه پست‌های قبلی...", done_note="تنظیمات پیج بررسی شد")
+    analytics_text = analytics_report or ensure_fresh_analytics(
+        page, tracker.chat_ids, tracker=tracker, force=False, max_age_hours=ANALYTICS_REFRESH_HOURS
+    )
+    tracker.update(percent=13, stage="بررسی موضوع و تاریخچه پست‌های قبلی...")
 
     custom_topic = (page.get("custom_topic") or "").strip()
     if custom_topic == "__CANCEL__":
@@ -1527,16 +1663,21 @@ def run_quran_page(page, tracker):
     past_res = supabase.table("posts").select("topic").eq("page_id", page["id"]).order("created_at", desc=True).limit(15).execute()
     past_topics = "، ".join([r["topic"] for r in (past_res.data or []) if r.get("topic")]) or "ندارد"
     topic_rule = f"موضوع درخواستی مدیر پیج: «{custom_topic}»" if custom_topic else f"یک موضوع جدید از قرآن انتخاب کن که در این لیست نباشد: {past_topics}"
+    analytics_block = build_analytics_prompt_block(analytics_text, has_custom_topic=bool(custom_topic))
 
     prompt = f"""
     تو مدیر محتوای پیج «{page['handle']}» هستی. {topic_rule}
+    {analytics_block}
     قوانین: یک آیه واحد (حداکثر ۲۰ کلمه عربی)، نریشن فارسی با اعراب‌گذاری کامل در narration_vocalized و ساده در narration_clean، و {scene_count} پرامپت انگلیسی با سبک {style_desc}.
+    در "caption" یک کپشن صمیمی با سوال کوتاه و ملموس برای کامنت‌گیری بنویس و در "story_poll" یک نظرسنجی استوری ۲گزینه‌ای پیشنهاد بده.
     خروجی دقیق JSON:
     {{
       "surah_number": 13, "ayah_number": 28, "surah_ayah_label": "سوره مبارکه رعد • آیه ۲۸",
       "topic": "عنوان + نام سوره و آیه", "arabic_text": "متن عربی آیه", "persian_translation": "ترجمه روان فارسی آیه",
       "narration_vocalized": "متنِ با اعراب‌گذاریِ کامل...", "narration_clean": "متن ساده",
-      "caption": "کپشن کامل اینستاگرام", "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
+      "caption": "کپشن کامل اینستاگرام با سوال کوتاه کامنت‌گیر",
+      "story_poll": {{"question": "سوال استوری", "options": ["گزینه ۱", "گزینه ۲"]}},
+      "image_prompts": ["Cinematic vertical 9:16 scene 1, {style_desc}"]
     }}
     """
     data = call_gemini_with_fallback(
@@ -1544,14 +1685,15 @@ def run_quran_page(page, tracker):
         tracker,
         stage_base_percent=16,
         json_mode=True,
-        stage_label="انتخاب آیه و نگارش سناریوی قرآنی",
+        stage_label="انتخاب آیه و نگارش سناریو با اعمال تحلیل پیج",
     )
     data["image_prompts"] = data["image_prompts"][:scene_count]
+    story_poll = data.get("story_poll")
     tracker.update(
         percent=30,
         topic=data["topic"],
         stage=f"دریافت صوت تلاوت قرآن ({data['surah_ayah_label']})...",
-        done_note="آیه و سناریوی قرآنی آماده شد",
+        done_note="آیه و سناریو بر اساس تحلیل پیج آماده شد",
     )
 
     ayah_path, verified_ar, rec_source = fetch_quran_recitation(
@@ -1640,12 +1782,18 @@ def run_quran_page(page, tracker):
         "caption": full_caption, "video_url": video_url, "status": "published",
     }).execute()
 
+    poll_summary = ""
+    if isinstance(story_poll, dict) and story_poll.get("question"):
+        opts = story_poll.get("options") or []
+        opt_line = f" ({' / '.join(opts[:2])})" if opts else ""
+        poll_summary = f"\n💡 <b>استوری نظرسنجی پیشنهادی:</b> {html.escape(str(story_poll['question']))}{html.escape(opt_line)}"
+
     summary = (
         f"✅ <b>ریلز جدید در {html.escape(page['handle'])} منتشر شد!</b>\n"
         "🟩🟩🟩🟩🟩🟩🟩🟩🟩🟩 <b>100%</b>\n\n"
         f"📌 <b>موضوع:</b> {html.escape(data['topic'])}\n"
         f"🔊 <b>تلاوت قرآن:</b> {html.escape(rec_source)}\n"
-        f"📝 <b>نریشن:</b> <i>«{html.escape(nar_clean)}»</i>"
+        f"📝 <b>نریشن:</b> <i>«{html.escape(nar_clean)}»</i>{poll_summary}"
     )
     tracker.complete(summary, video_url=video_url)
 
@@ -1680,20 +1828,34 @@ def main():
     else:
         pages_to_run = supabase.table("pages").select("*").eq("auto_enabled", True).execute().data or []
 
+    # حالت اجرای تحلیل زنده مستقل از دکمه تلگرام (engine == "analyze")
+    if STORY_ENGINE == "analyze":
+        for page in pages_to_run:
+            recipients = get_page_recipients(page)
+            ensure_fresh_analytics(page, recipients, tracker=None, force=True, notify_telegram=True)
+        return
+
     for page in pages_to_run:
         if not is_page_owner_active(page):
             continue
         recipients = get_page_recipients(page)
-        if event_name == "schedule":
-            run_daily_analytics_for_page(page, recipients)
-
         tracker = LiveProgressTracker(page["id"], page["handle"], recipients)
         tracker.start()
         try:
+            # در زمان‌بندی ۲۴ ساعته حتماً تحلیل تازه بگیر؛ در اجرای دستی اگر >24 ساعت گذشته بود تازه بگیر
+            refresh_hours = 20 if event_name == "schedule" else ANALYTICS_REFRESH_HOURS
+            analytics_report = ensure_fresh_analytics(
+                page,
+                recipients,
+                tracker=tracker,
+                force=False,
+                max_age_hours=refresh_hours,
+                notify_telegram=True,
+            )
             if page.get("page_type") == "story":
-                run_story_page(page, tracker, existing_job=None, engine=STORY_ENGINE)
+                run_story_page(page, tracker, existing_job=None, engine=STORY_ENGINE, analytics_report=analytics_report)
             else:
-                run_quran_page(page, tracker)
+                run_quran_page(page, tracker, analytics_report=analytics_report)
         except Exception as e:
             tracker.fail(e)
             if TARGET_PAGE_ID and not isinstance(e, InterruptedError):
